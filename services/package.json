@@ -13,11 +13,11 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "typecheck": "npm run typecheck --workspaces --if-present",
+    "typecheck": "npm run build --workspace=@ota/shared && npm run typecheck --workspaces --if-present",
     "test:unit": "vitest run --config vitest.config.ts --exclude \"**/*.integration.test.ts\"",
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test": "npm run test:unit",
-    "build": "npm run build --workspaces --if-present"
+    "build": "npm run build --workspace=@ota/shared && npm run build --workspaces --if-present"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
