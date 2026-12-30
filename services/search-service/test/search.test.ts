@@ -676,4 +676,105 @@ describe('search-service', () => {
       /ota_supplier_requests_total\{[^}]*supplier="flight"[^}]*outcome="circuit_open"[^}]*\}\s+1/,
     );
   });
+
+  it('cancels unread response bodies on 401, 5xx, and other non-ok supplier responses', async () => {
+    function trackedErrorResponse(status: number, cancelSpies: Array<ReturnType<typeof vi.spyOn>>) {
+      const response = jsonResponse({ error: `HTTP ${status}` }, status);
+      expect(response.body).not.toBeNull();
+      cancelSpies.push(vi.spyOn(response.body!, 'cancel'));
+      return response;
+    }
+
+    // 401 (initial + post-refresh)
+    {
+      const cancelSpies: Array<ReturnType<typeof vi.spyOn>> = [];
+      const { store } = createMemoryOfferStore();
+      const { secrets } = createFakeSecrets({
+        [HOTEL_SECRET_NAME]: 'bad-key',
+        [FLIGHT_SECRET_NAME]: 'flight-key',
+      });
+      const fetchImpl = vi.fn<typeof fetch>(async () => trackedErrorResponse(401, cancelSpies));
+
+      const app = registerApp(
+        buildSearchApp({
+          supplierBaseUrl: BASE_URL,
+          offerStore: store,
+          secrets,
+          registry: new Registry(),
+          fetchImpl,
+        }),
+      );
+
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/v1/search?destination=DAD&checkIn=2026-06-01&checkOut=2026-06-03&type=hotel',
+      });
+      expect(res.statusCode).toBe(200);
+      expect(cancelSpies).toHaveLength(2);
+      for (const spy of cancelSpies) {
+        expect(spy).toHaveBeenCalledTimes(1);
+      }
+    }
+
+    // 503 (retry + final failure)
+    {
+      const cancelSpies: Array<ReturnType<typeof vi.spyOn>> = [];
+      const { store } = createMemoryOfferStore();
+      const { secrets } = createFakeSecrets({
+        [HOTEL_SECRET_NAME]: 'hotel-key',
+        [FLIGHT_SECRET_NAME]: 'flight-key',
+      });
+      const fetchImpl = vi.fn<typeof fetch>(async () => trackedErrorResponse(503, cancelSpies));
+
+      const app = registerApp(
+        buildSearchApp({
+          supplierBaseUrl: BASE_URL,
+          offerStore: store,
+          secrets,
+          registry: new Registry(),
+          fetchImpl,
+          supplierMaxRetries: 1,
+        }),
+      );
+
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/v1/search?destination=DAD&checkIn=2026-06-01&checkOut=2026-06-03&type=hotel',
+      });
+      expect(res.statusCode).toBe(200);
+      expect(cancelSpies).toHaveLength(2);
+      for (const spy of cancelSpies) {
+        expect(spy).toHaveBeenCalledTimes(1);
+      }
+    }
+
+    // Other non-ok (404)
+    {
+      const cancelSpies: Array<ReturnType<typeof vi.spyOn>> = [];
+      const { store } = createMemoryOfferStore();
+      const { secrets } = createFakeSecrets({
+        [HOTEL_SECRET_NAME]: 'hotel-key',
+        [FLIGHT_SECRET_NAME]: 'flight-key',
+      });
+      const fetchImpl = vi.fn<typeof fetch>(async () => trackedErrorResponse(404, cancelSpies));
+
+      const app = registerApp(
+        buildSearchApp({
+          supplierBaseUrl: BASE_URL,
+          offerStore: store,
+          secrets,
+          registry: new Registry(),
+          fetchImpl,
+        }),
+      );
+
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/v1/search?destination=DAD&checkIn=2026-06-01&checkOut=2026-06-03&type=hotel',
+      });
+      expect(res.statusCode).toBe(200);
+      expect(cancelSpies).toHaveLength(1);
+      expect(cancelSpies[0]).toHaveBeenCalledTimes(1);
+    }
+  });
 });

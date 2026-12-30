@@ -175,6 +175,10 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function cancelResponseBody(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => {});
+}
+
 export class SupplierClient {
   private readonly baseUrl: string;
   private readonly secrets: Pick<SecretCacheClient, 'getSecret' | 'invalidate'>;
@@ -330,6 +334,7 @@ export class SupplierClient {
       }
 
       if (response.status === 401) {
+        await cancelResponseBody(response);
         if (!keyRefreshed) {
           keyRefreshed = true;
           this.logger?.warn(
@@ -347,6 +352,7 @@ export class SupplierClient {
       }
 
       if (response.status >= 500) {
+        await cancelResponseBody(response);
         if (retriesUsed < this.maxRetries) {
           retriesUsed += 1;
           this.logger?.warn(
@@ -364,6 +370,7 @@ export class SupplierClient {
       }
 
       if (!response.ok) {
+        await cancelResponseBody(response);
         throw new SupplierError(
           supplier,
           'error',

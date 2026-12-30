@@ -136,4 +136,74 @@ describe('CircuitBreaker', () => {
     currentTime = 26_000;
     expect(breaker.getState()).toBe('half_open');
   });
+
+  it('ignores stale in-flight settlements after breaker transitions to open or half-open', async () => {
+    function createDeferred<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    let currentTime = 1_000;
+    const breaker = new CircuitBreaker({
+      failureThreshold: 2,
+      cooldownMs: 5_000,
+      now: () => currentTime,
+    });
+
+    const staleSuccess = createDeferred<string>();
+    const staleFailure = createDeferred<string>();
+    const staleDuringHalfOpen = createDeferred<string>();
+
+    const pSuccess = breaker.execute(() => staleSuccess.promise);
+    const pFailure = breaker.execute(() => staleFailure.promise);
+    const pDuringHalfOpen = breaker.execute(() => staleDuringHalfOpen.promise);
+
+    // Two fast failures open the breaker at t=1_000 (cooldown expires at t=6_000).
+    for (let i = 0; i < 2; i += 1) {
+      await expect(
+        breaker.execute(async () => {
+          throw new Error('fast fail');
+        }),
+      ).rejects.toThrow('fast fail');
+    }
+    expect(breaker.getState()).toBe('open');
+
+    // Stale success must not close the open breaker.
+    staleSuccess.resolve('late ok');
+    await expect(pSuccess).resolves.toBe('late ok');
+    expect(breaker.getState()).toBe('open');
+
+    // Stale failure at t=4_000 must not extend openedAt past t=1_000.
+    currentTime = 4_000;
+    staleFailure.reject(new Error('late fail'));
+    await expect(pFailure).rejects.toThrow('late fail');
+    expect(breaker.getState()).toBe('open');
+
+    // Cooldown still expires at t=6_000 (not t=9_000).
+    currentTime = 6_000;
+    expect(breaker.getState()).toBe('half_open');
+
+    // Start the single legitimate half-open probe.
+    const probe = createDeferred<string>();
+    const pProbe = breaker.execute(() => probe.promise);
+
+    // Stale settlement from the old closed epoch must not close, re-open, or clear halfOpenInFlight.
+    staleDuringHalfOpen.resolve('very late ok');
+    await expect(pDuringHalfOpen).resolves.toBe('very late ok');
+    expect(breaker.getState()).toBe('half_open');
+
+    await expect(breaker.execute(async () => 'concurrent')).rejects.toBeInstanceOf(
+      CircuitBreakerOpenError,
+    );
+
+    // Legitimate half-open probe closes the breaker when it resolves.
+    probe.resolve('probe ok');
+    await expect(pProbe).resolves.toBe('probe ok');
+    expect(breaker.getState()).toBe('closed');
+  });
 });

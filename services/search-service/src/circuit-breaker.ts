@@ -32,6 +32,7 @@ export class CircuitBreaker {
   private readonly onStateChange?: (state: CircuitState) => void;
 
   private state: CircuitState = 'closed';
+  private epoch = 0;
   private consecutiveFailures = 0;
   private openedAt?: number;
   private halfOpenInFlight = false;
@@ -73,12 +74,13 @@ export class CircuitBreaker {
       this.halfOpenInFlight = true;
     }
 
+    const callEpoch = this.epoch;
     try {
       const result = await fn();
-      this.recordSuccess();
+      this.recordSuccess(callEpoch);
       return result;
     } catch (err) {
-      this.recordFailure(isHalfOpenProbe);
+      this.recordFailure(callEpoch, isHalfOpenProbe);
       throw err;
     }
   }
@@ -94,14 +96,20 @@ export class CircuitBreaker {
     }
   }
 
-  private recordSuccess(): void {
+  private recordSuccess(callEpoch: number): void {
+    if (callEpoch !== this.epoch) {
+      return;
+    }
     this.consecutiveFailures = 0;
     this.openedAt = undefined;
     this.halfOpenInFlight = false;
     this.transitionTo('closed');
   }
 
-  private recordFailure(wasHalfOpenProbe: boolean): void {
+  private recordFailure(callEpoch: number, wasHalfOpenProbe: boolean): void {
+    if (callEpoch !== this.epoch) {
+      return;
+    }
     this.halfOpenInFlight = false;
     if (wasHalfOpenProbe) {
       this.openedAt = this.now();
@@ -121,6 +129,7 @@ export class CircuitBreaker {
       return;
     }
     this.state = next;
+    this.epoch += 1;
     this.onStateChange?.(next);
   }
 }
