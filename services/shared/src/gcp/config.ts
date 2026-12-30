@@ -53,18 +53,18 @@ export function resolveGcpConfig(
     location,
     flociEndpoint,
     flociHostPort,
-    voucherBucket: env.GCS_VOUCHER_BUCKET || env.VOUCHER_BUCKET || 'ota-vouchers-local',
-    auditBucket: env.GCS_AUDIT_BUCKET || env.AUDIT_BUCKET || 'ota-audit-logs-local',
+    voucherBucket: env.GCS_VOUCHER_BUCKET || env.VOUCHER_BUCKET || 'ota-vouchers',
+    auditBucket: env.GCS_AUDIT_BUCKET || env.AUDIT_BUCKET || 'ota-audit-logs',
     bookingTopic: env.PUBSUB_BOOKING_TOPIC || env.BOOKING_TOPIC || 'booking-events',
     fulfillmentSub:
-      env.PUBSUB_FULFILLMENT_SUB || env.FULFILLMENT_SUB || 'fulfillment-booking-events',
+      env.PUBSUB_FULFILLMENT_SUB || env.FULFILLMENT_SUB || 'booking-events-fulfillment',
     kmsKeyRing: env.KMS_KEY_RING || 'ota-keyring',
-    kmsPiiKey: env.KMS_PII_KEY || 'pii-key',
-    kmsSignKey: env.KMS_SIGN_KEY || 'voucher-sign-key',
-    tasksQueue: env.CLOUD_TASKS_QUEUE || env.TASKS_QUEUE || 'booking-expiry',
+    kmsPiiKey: env.KMS_PII_KEY || 'ota-pii-key',
+    kmsSignKey: env.KMS_SIGN_KEY || 'ota-voucher-sign-key',
+    tasksQueue: env.CLOUD_TASKS_QUEUE || env.TASKS_QUEUE || 'booking-expiry-queue',
     signerServiceAccount:
       env.SIGNER_SERVICE_ACCOUNT ||
-      `ota-signer@${projectId}.iam.gserviceaccount.com`,
+      `fulfillment-sa@${projectId}.iam.gserviceaccount.com`,
   };
 }
 

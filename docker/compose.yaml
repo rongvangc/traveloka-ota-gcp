@@ -1,3 +1,20 @@
+x-gcp-env: &gcp-env
+  GOOGLE_CLOUD_PROJECT: "floci-local"
+  GCP_LOCATION: "us-central1"
+  FLOCI_ENDPOINT: "http://floci-gcp:4588"
+  FIRESTORE_EMULATOR_HOST: "floci-gcp:4588"
+  PUBSUB_EMULATOR_HOST: "floci-gcp:4588"
+  STORAGE_EMULATOR_HOST: "http://floci-gcp:4588"
+  GCS_VOUCHER_BUCKET: "ota-vouchers"
+  GCS_AUDIT_BUCKET: "ota-audit-logs"
+  PUBSUB_BOOKING_TOPIC: "booking-events"
+  PUBSUB_FULFILLMENT_SUB: "booking-events-fulfillment"
+  KMS_KEY_RING: "ota-keyring"
+  KMS_PII_KEY: "ota-pii-key"
+  KMS_SIGN_KEY: "ota-voucher-sign-key"
+  CLOUD_TASKS_QUEUE: "booking-expiry-queue"
+  SIGNER_SERVICE_ACCOUNT: "fulfillment-sa@floci-local.iam.gserviceaccount.com"
+
 services:
   floci-gcp:
     image: floci/floci-gcp:latest
@@ -14,6 +31,8 @@ services:
     volumes:
       - floci-gcp-data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - ota-net
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck.sh"]
       interval: 5s
@@ -21,6 +40,114 @@ services:
       retries: 10
       start_period: 5s
     restart: unless-stopped
+
+  floci-ui:
+    image: floci/floci-ui:latest
+    container_name: ota-floci-ui
+    ports:
+      - "4500:4500"
+    environment:
+      PORT: "4500"
+      FLOCI_GCP_ENDPOINT: "http://floci-gcp:4588"
+      GCP_ENDPOINT: "http://floci-gcp:4588"
+      FLOCI_GCP_PROJECT: "floci-local"
+    networks:
+      - ota-net
+    depends_on:
+      floci-gcp:
+        condition: service_healthy
+    restart: unless-stopped
+
+  mock-suppliers:
+    build:
+      context: ../services
+      dockerfile: mock-suppliers/Dockerfile
+    image: ota-mock-suppliers:dev
+    container_name: ota-mock-suppliers
+    ports:
+      - "4000:4000"
+    environment:
+      NODE_ENV: "production"
+      PORT: "4000"
+      # Matches bootstrapped/Terraform Secret Manager values (override via env / .env).
+      HOTEL_SUPPLIER_KEY: "${HOTEL_SUPPLIER_KEY:-dev-hotel-supplier-key}"
+      FLIGHT_SUPPLIER_KEY: "${FLIGHT_SUPPLIER_KEY:-dev-flight-supplier-key}"
+    networks:
+      - ota-net
+    depends_on:
+      floci-gcp:
+        condition: service_healthy
+    restart: unless-stopped
+
+  search-service:
+    build:
+      context: ../services
+      dockerfile: search-service/Dockerfile
+    image: ota-search-service:dev
+    container_name: ota-search-service
+    ports:
+      - "3001:3001"
+    environment:
+      <<: *gcp-env
+      NODE_ENV: "production"
+      PORT: "3001"
+      SUPPLIER_BASE_URL: "http://mock-suppliers:4000"
+    networks:
+      - ota-net
+    depends_on:
+      floci-gcp:
+        condition: service_healthy
+      mock-suppliers:
+        condition: service_healthy
+    restart: unless-stopped
+
+  booking-service:
+    build:
+      context: ../services
+      dockerfile: booking-service/Dockerfile
+    image: ota-booking-service:dev
+    container_name: ota-booking-service
+    ports:
+      - "3002:3002"
+    environment:
+      <<: *gcp-env
+      NODE_ENV: "production"
+      PORT: "3002"
+      SUPPLIER_BASE_URL: "http://mock-suppliers:4000"
+      BOOKING_SERVICE_SELF_URL: "http://booking-service:3002"
+      BOOKING_HOLD_TTL_SECONDS: "60"
+      ENABLE_LOCAL_EXPIRY_TIMER: "true"
+    networks:
+      - ota-net
+    depends_on:
+      floci-gcp:
+        condition: service_healthy
+      mock-suppliers:
+        condition: service_healthy
+    restart: unless-stopped
+
+  fulfillment-service:
+    build:
+      context: ../services
+      dockerfile: fulfillment-service/Dockerfile
+    image: ota-fulfillment-service:dev
+    container_name: ota-fulfillment-service
+    ports:
+      - "3003:3003"
+    environment:
+      <<: *gcp-env
+      NODE_ENV: "production"
+      PORT: "3003"
+    networks:
+      - ota-net
+    depends_on:
+      floci-gcp:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  ota-net:
+    driver: bridge
 
 volumes:
   floci-gcp-data:
