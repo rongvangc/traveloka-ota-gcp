@@ -1,0 +1,27 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ota-api-ingress
+  namespace: ota
+  labels:
+    app.kubernetes.io/name: ota-api-ingress
+spec:
+  # Intentionally omits ingressClassName so k3s (traefik) and GKE (gce) use their default IngressClass.
+  # Only public API routes are exposed; /admin/faults and /internal/* are NEVER exposed via Ingress.
+  rules:
+    - http:
+        paths:
+          - path: /api/v1/search
+            pathType: Prefix
+            backend:
+              service:
+                name: search-service
+                port:
+                  number: 3001
+          - path: /api/v1/bookings
+            pathType: Prefix
+            backend:
+              service:
+                name: booking-service
+                port:
+                  number: 3002

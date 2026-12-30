@@ -1,0 +1,66 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ota-config
+  namespace: ota
+data:
+  GOOGLE_CLOUD_PROJECT: "floci-local"
+  GCP_LOCATION: "us-central1"
+  GCP_ACCESS_TOKEN: "floci"
+  # floci-gcp runs on docker_default and attaches spawned k3s nodes to the same network
+  FLOCI_ENDPOINT: "http://floci-gcp:4588"
+  FLOCI_GCP_BASE_URL: "http://floci-gcp:4588"
+  # Firestore & Pub/Sub require host:port (no scheme); Storage expects full HTTP URL
+  FIRESTORE_EMULATOR_HOST: "floci-gcp:4588"
+  PUBSUB_EMULATOR_HOST: "floci-gcp:4588"
+  STORAGE_EMULATOR_HOST: "http://floci-gcp:4588"
+  # OpenTelemetry Collector inside observability namespace
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.observability.svc.cluster.local:4318"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-suppliers
+  namespace: ota
+spec:
+  template:
+    spec:
+      containers:
+        - name: mock-suppliers
+          imagePullPolicy: IfNotPresent
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: search-service
+  namespace: ota
+spec:
+  template:
+    spec:
+      containers:
+        - name: search-service
+          imagePullPolicy: IfNotPresent
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: booking-service
+  namespace: ota
+spec:
+  template:
+    spec:
+      containers:
+        - name: booking-service
+          imagePullPolicy: IfNotPresent
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fulfillment-service
+  namespace: ota
+spec:
+  template:
+    spec:
+      containers:
+        - name: fulfillment-service
+          imagePullPolicy: IfNotPresent

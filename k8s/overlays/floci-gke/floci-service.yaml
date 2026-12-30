@@ -1,0 +1,36 @@
+# Bridges in-cluster pods (CoreDNS in k3s cannot query Docker's embedded 127.0.0.11 DNS)
+# to the ota-floci-gcp container running on the shared docker_ota-net bridge network.
+# If ota-floci-gcp is recreated with a different IP, check:
+#   docker inspect ota-floci-gcp --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}'
+apiVersion: v1
+kind: Service
+metadata:
+  name: floci-gcp
+  namespace: ota
+  labels:
+    app: floci-gcp
+spec:
+  type: ClusterIP
+  ports:
+    - name: gcp
+      port: 4588
+      targetPort: 4588
+      protocol: TCP
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: floci-gcp-1
+  namespace: ota
+  labels:
+    kubernetes.io/service-name: floci-gcp
+addressType: IPv4
+ports:
+  - name: gcp
+    port: 4588
+    protocol: TCP
+endpoints:
+  - addresses:
+      - "172.23.0.2"
+    conditions:
+      ready: true

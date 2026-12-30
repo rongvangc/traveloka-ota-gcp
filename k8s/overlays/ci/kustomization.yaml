@@ -1,0 +1,25 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: ota
+
+resources:
+  - ../../base
+
+# Placeholder secret so CI rendering/kubeconform validation verifies complete pod specs.
+secretGenerator:
+  - name: mock-suppliers-keys
+    literals:
+      - hotel-supplier-key=ci-placeholder-hotel-key
+      - flight-supplier-key=ci-placeholder-flight-key
+
+# Ephemeral CI image tag transformer validating Kustomize image overrides.
+images:
+  - name: ghcr.io/rongvangc/ota-mock-suppliers
+    newTag: ci-validate
+  - name: ghcr.io/rongvangc/ota-search-service
+    newTag: ci-validate
+  - name: ghcr.io/rongvangc/ota-booking-service
+    newTag: ci-validate
+  - name: ghcr.io/rongvangc/ota-fulfillment-service
+    newTag: ci-validate

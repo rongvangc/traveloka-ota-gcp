@@ -1,0 +1,35 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: ota
+
+resources:
+  - ../../base
+  - floci-service.yaml
+
+patches:
+  - path: patch-env.yaml
+
+# Local-emulator-only supplier keys matching services/mock-suppliers/src/app.ts dev defaults
+# and Terraform floci-local tfvars. search-service and booking-service NEVER read these;
+# they fetch keys from GCP Secret Manager (floci-gcp).
+# In real GCP, replace this secretGenerator with External Secrets Operator / Secret Manager CSI.
+secretGenerator:
+  - name: mock-suppliers-keys
+    literals:
+      - hotel-supplier-key=dev-hotel-supplier-key
+      - flight-supplier-key=dev-flight-supplier-key
+
+images:
+  - name: ghcr.io/rongvangc/ota-mock-suppliers
+    newName: ghcr.io/rongvangc/ota-mock-suppliers
+    newTag: latest
+  - name: ghcr.io/rongvangc/ota-search-service
+    newName: ghcr.io/rongvangc/ota-search-service
+    newTag: latest
+  - name: ghcr.io/rongvangc/ota-booking-service
+    newName: ghcr.io/rongvangc/ota-booking-service
+    newTag: latest
+  - name: ghcr.io/rongvangc/ota-fulfillment-service
+    newName: ghcr.io/rongvangc/ota-fulfillment-service
+    newTag: latest

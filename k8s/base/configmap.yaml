@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ota-config
+  namespace: ota
+data:
+  NODE_ENV: "production"
+  LOG_LEVEL: "info"
+  # GCP / @ota/shared defaults (services/shared/src/gcp/config.ts)
+  GOOGLE_CLOUD_PROJECT: "floci-local"
+  GCP_LOCATION: "us-central1"
+  GCS_VOUCHER_BUCKET: "ota-vouchers"
+  GCS_AUDIT_BUCKET: "ota-audit-logs"
+  PUBSUB_BOOKING_TOPIC: "booking-events"
+  PUBSUB_FULFILLMENT_SUB: "booking-events-fulfillment"
+  KMS_KEY_RING: "ota-keyring"
+  KMS_PII_KEY: "ota-pii-key"
+  KMS_SIGN_KEY: "ota-voucher-sign-key"
+  CLOUD_TASKS_QUEUE: "booking-expiry-queue"
+  SIGNER_SERVICE_ACCOUNT: "fulfillment-sa@floci-local.iam.gserviceaccount.com"
+  # Inter-service endpoints
+  SUPPLIER_BASE_URL: "http://mock-suppliers:4000"
+  BOOKING_SERVICE_SELF_URL: "http://booking-service:3002"
+  # Booking hold expiry settings (in-process timer backs up Cloud Tasks STUB on floci-gcp 0.16.0)
+  BOOKING_HOLD_TTL_SECONDS: "120"
+  ENABLE_LOCAL_EXPIRY_TIMER: "true"
+  # OpenTelemetry OTLP/HTTP collector endpoint (services/shared/src/telemetry.ts)
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.observability.svc.cluster.local:4318"
