@@ -18,12 +18,12 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$TerraformDir = "infra\terraform\envs\floci-local",
+    [string]$TerraformDir = "infra\terraform\envs\test",
     [string]$FlociBaseUrl = "http://localhost:4588",
-    [string]$ProjectId = "floci-local",
+    [string]$ProjectId = "ota-test",
     [string]$Location = "us-central1",
-    [string]$ClusterName = "ota-gke-cluster",
-    [string]$OutputPath = ".kube\floci-gke.yaml",
+    [string]$ClusterName = "ota-gke-test",
+    [string]$OutputPath = ".kube\ota-test.yaml",
     [string]$Token = "floci",
     [switch]$UseExecAuth
 )

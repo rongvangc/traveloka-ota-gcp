@@ -2,9 +2,10 @@ module "gke" {
   source = "../../modules/gke"
 
   project_id          = var.project_id
-  cluster_name        = "ota-gke-cluster"
+  cluster_name        = "ota-gke-test"
   location            = var.region
   enable_gke          = var.enable_gke
+  initial_node_count  = 1
   deletion_protection = false
 }
 
@@ -13,8 +14,8 @@ module "storage" {
 
   project_id          = var.project_id
   location            = var.storage_location
-  voucher_bucket_name = "ota-vouchers"
-  audit_bucket_name   = "ota-audit-logs"
+  voucher_bucket_name = "ota-vouchers-test"
+  audit_bucket_name   = "ota-audit-logs-test"
   force_destroy       = true
 }
 

@@ -1,0 +1,182 @@
+name: Terraform Infra (Test -> Prod)
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'infra/terraform/**'
+      - '.github/workflows/terraform.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'infra/terraform/**'
+      - '.github/workflows/terraform.yml'
+  workflow_dispatch:
+
+concurrency:
+  # Never cancel an in-flight apply on main (prevents corrupting/locking Terraform state).
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  id-token: write # Required when switching to real GCP Workload Identity Federation
+
+jobs:
+  plan:
+    name: Terraform Plan (${{ matrix.env }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env:
+          - test
+          - prod
+    services:
+      # $0 local-style GCP emulator inside GitHub Actions.
+      # For real GCP: remove this service block and authenticate via google-github-actions/auth@v2 (OIDC).
+      floci-gcp:
+        image: floci/floci-gcp:latest
+        ports:
+          - 4588:4588
+        env:
+          FLOCI_GCP_PORT: '4588'
+          FLOCI_GCP_DEFAULT_PROJECT_ID: 'ota-${{ matrix.env }}'
+          FLOCI_GCP_STORAGE_MODE: 'memory'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Wait for floci-gcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:4588/_floci/health > /dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "ERROR: floci-gcp failed to start" >&2
+          exit 1
+
+      - name: Setup Terraform 1.11.4
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.11.4'
+          terraform_wrapper: false
+
+      - name: Terraform fmt, init, validate & plan (${{ matrix.env }})
+        working-directory: infra/terraform/envs/${{ matrix.env }}
+        shell: bash
+        env:
+          # Prod secrets come from GitHub Secrets (fallback only for $0 floci-gcp CI dry-run).
+          TF_VAR_hotel_supplier_api_key: ${{ secrets.PROD_HOTEL_SUPPLIER_API_KEY || 'ci-dryrun-hotel-key' }}
+          TF_VAR_flight_supplier_api_key: ${{ secrets.PROD_FLIGHT_SUPPLIER_API_KEY || 'ci-dryrun-flight-key' }}
+        run: |
+          set -euo pipefail
+          terraform fmt -check -recursive ../..
+          terraform init
+          terraform validate
+          terraform plan -no-color -var="enable_gke=false" | tee plan.txt
+          {
+            echo "### Terraform Plan: \`${{ matrix.env }}\`"
+            echo '```text'
+            tail -n 60 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply-test:
+    name: Terraform Apply (test)
+    if: github.event_name != 'pull_request'
+    needs: [plan]
+    runs-on: ubuntu-latest
+    environment: test
+    services:
+      floci-gcp:
+        image: floci/floci-gcp:latest
+        ports:
+          - 4588:4588
+        env:
+          FLOCI_GCP_PORT: '4588'
+          FLOCI_GCP_DEFAULT_PROJECT_ID: 'ota-test'
+          FLOCI_GCP_STORAGE_MODE: 'memory'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Wait for floci-gcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:4588/_floci/health > /dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Setup Terraform 1.11.4
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.11.4'
+          terraform_wrapper: false
+
+      - name: Apply test infrastructure
+        working-directory: infra/terraform/envs/test
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform init
+          terraform apply -auto-approve -var="enable_gke=false"
+          terraform output
+
+  apply-prod:
+    name: Terraform Apply (prod - Manual Approval)
+    if: github.event_name != 'pull_request'
+    needs: [apply-test]
+    runs-on: ubuntu-latest
+    # In GitHub Settings -> Environments -> production: enable "Required reviewers"
+    # so this job pauses for human approval before touching prod!
+    environment: production
+    services:
+      floci-gcp:
+        image: floci/floci-gcp:latest
+        ports:
+          - 4588:4588
+        env:
+          FLOCI_GCP_PORT: '4588'
+          FLOCI_GCP_DEFAULT_PROJECT_ID: 'ota-prod'
+          FLOCI_GCP_STORAGE_MODE: 'memory'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Wait for floci-gcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:4588/_floci/health > /dev/null 2>&1 && exit 0
+            sleep 2
+          done
+          exit 1
+
+      - name: Setup Terraform 1.11.4
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.11.4'
+          terraform_wrapper: false
+
+      - name: Apply prod infrastructure
+        working-directory: infra/terraform/envs/prod
+        shell: bash
+        env:
+          TF_VAR_hotel_supplier_api_key: ${{ secrets.PROD_HOTEL_SUPPLIER_API_KEY || 'ci-dryrun-hotel-key' }}
+          TF_VAR_flight_supplier_api_key: ${{ secrets.PROD_FLIGHT_SUPPLIER_API_KEY || 'ci-dryrun-flight-key' }}
+        run: |
+          set -euo pipefail
+          terraform init
+          terraform apply -auto-approve -var="enable_gke=false"
+          terraform output

@@ -7,6 +7,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -81,8 +82,8 @@ jobs:
           terraform_version: '1.11.4'
           terraform_wrapper: false
 
-      - name: Terraform format check, init, validate & apply (enable_gke=false)
-        working-directory: infra/terraform/envs/floci-local
+      - name: Terraform format check, init, validate & apply test env (enable_gke=false)
+        working-directory: infra/terraform/envs/test
         shell: bash
         run: |
           set -euo pipefail
@@ -90,6 +91,14 @@ jobs:
           terraform init
           terraform validate
           terraform apply -auto-approve -var="enable_gke=false"
+
+      - name: Terraform validate prod env (no apply in CI)
+        working-directory: infra/terraform/envs/prod
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform init
+          terraform validate
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -158,7 +167,7 @@ jobs:
 
   build-and-push:
     name: Build & Push (${{ matrix.service }})
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs:
       - lint-and-unit
       - integration-and-iac
