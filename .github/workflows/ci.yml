@@ -1,0 +1,202 @@
+name: CI/CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-unit:
+    name: Lint, Typecheck, Unit Tests & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: services/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck workspaces
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Build workspaces
+        run: npm run build
+
+  integration-and-iac:
+    name: Terraform IaC & Live floci-gcp Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      floci-gcp:
+        image: floci/floci-gcp:latest
+        ports:
+          - 4588:4588
+        env:
+          FLOCI_GCP_PORT: '4588'
+          FLOCI_GCP_DEFAULT_PROJECT_ID: 'floci-local'
+          FLOCI_GCP_STORAGE_MODE: 'memory'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Wait for floci-gcp health endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:4588/_floci/health > /dev/null 2>&1; then
+              echo "floci-gcp is healthy!"
+              curl -fsS http://localhost:4588/_floci/health
+              echo ""
+              exit 0
+            fi
+            echo "Waiting for floci-gcp (${i}/30)..."
+            sleep 2
+          done
+          echo "ERROR: floci-gcp did not become healthy in time." >&2
+          exit 1
+
+      - name: Setup Terraform 1.11.4
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.11.4'
+          terraform_wrapper: false
+
+      - name: Terraform format check, init, validate & apply (enable_gke=false)
+        working-directory: infra/terraform/envs/floci-local
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform fmt -check -recursive ../..
+          terraform init -upgrade
+          terraform validate
+          terraform apply -auto-approve -var="enable_gke=false"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: services/package-lock.json
+
+      - name: Install service dependencies
+        working-directory: services
+        run: npm ci
+
+      - name: Run integration tests against live floci-gcp
+        working-directory: services
+        env:
+          FLOCI_ENDPOINT: http://localhost:4588
+          GOOGLE_CLOUD_PROJECT: floci-local
+          GCP_LOCATION: us-central1
+          GCP_ACCESS_TOKEN: floci
+          FIRESTORE_EMULATOR_HOST: localhost:4588
+          PUBSUB_EMULATOR_HOST: localhost:4588
+          STORAGE_EMULATOR_HOST: http://localhost:4588
+        run: npm run test:integration
+
+  k8s-validate:
+    name: Kustomize Render & Kubeconform Schema Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kubectl and kubeconform
+        shell: bash
+        run: |
+          set -euo pipefail
+          KUBECTL_VERSION="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+          curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          chmod +x /usr/local/bin/kubectl
+
+          KUBECONFORM_VERSION="v0.6.7"
+          curl -fsSL -o /tmp/kubeconform.tar.gz \
+            "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          tar -xzf /tmp/kubeconform.tar.gz -C /usr/local/bin kubeconform
+          rm -f /tmp/kubeconform.tar.gz
+
+          kubectl version --client
+          kubeconform -v
+
+      - name: Render and validate k8s/overlays/floci-gke
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl kustomize k8s/overlays/floci-gke | kubeconform -summary -ignore-missing-schemas
+
+      - name: Render and validate k8s/overlays/ci
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl kustomize k8s/overlays/ci | kubeconform -summary -ignore-missing-schemas
+
+      - name: Render and validate k8s/observability
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl kustomize k8s/observability | kubeconform -summary -ignore-missing-schemas
+
+  build-and-push:
+    name: Build & Push (${{ matrix.service }})
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs:
+      - lint-and-unit
+      - integration-and-iac
+      - k8s-validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - mock-suppliers
+          - search-service
+          - booking-service
+          - fulfillment-service
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image to public GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: services
+          file: services/${{ matrix.service }}/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/ota-${{ matrix.service }}:sha-${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/ota-${{ matrix.service }}:latest
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
