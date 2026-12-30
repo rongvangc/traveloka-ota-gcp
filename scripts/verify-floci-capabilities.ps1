@@ -9,6 +9,27 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Run native executables safely under $ErrorActionPreference = "Stop" in Windows PowerShell 5.1
+# (2>&1 otherwise converts any native stderr line into a terminating NativeCommandError).
+function Invoke-NativeCapture {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $lines = & $FilePath @Arguments 2>&1 | ForEach-Object { "$_" }
+        $exitCode = [int]$LASTEXITCODE
+        return [PSCustomObject]@{
+            ExitCode = $exitCode
+            Output   = ($lines -join "`n").Trim()
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 # Windows PowerShell 5.1 helper for HTTP requests against localhost (returns @{ StatusCode; Body; Raw })
 function Invoke-FlociHttp {
     param(
@@ -98,14 +119,15 @@ function Invoke-CurlJson {
             $curlArgs += @("-H", "Content-Type: application/json", "--data-binary", "@$tmpBody")
         }
         $curlArgs += $Url
-        $codeStr = & curl.exe @curlArgs 2>&1
-        $exitCode = $LASTEXITCODE
+        $curlRes = Invoke-NativeCapture -FilePath "curl.exe" -Arguments $curlArgs
+        $exitCode = $curlRes.ExitCode
+        $codeStr = $curlRes.Output
         $raw = if (Test-Path $tmpOut) { [System.IO.File]::ReadAllText($tmpOut) } else { "" }
         $statusCode = 0
         if ($exitCode -eq 0 -and ($codeStr -match '^\d{3}$')) {
             $statusCode = [int]$codeStr
         } else {
-            if (-not $raw) { $raw = "$codeStr" }
+            if (-not $raw) { $raw = $codeStr }
         }
         $parsed = $null
         if ($raw) {
@@ -142,6 +164,7 @@ function Add-Result {
 $suffix = [Guid]::NewGuid().ToString("N").Substring(0, 8)
 $probeContainer = "ota-floci-probe-echo-$suffix"
 $probeStarted = $false
+$probeContainerAttempted = $false
 
 function Start-ProbeEcho {
     if ($probeStarted) { return $true }
@@ -166,8 +189,9 @@ ctrl.listen(8090, '0.0.0.0');
 '@
     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($js))
     $cmd = "echo $b64 | base64 -d > /tmp/echo.js && node /tmp/echo.js"
-    $null = & docker run -d --rm --name $probeContainer --network $DockerNetwork -p 18090:8090 node:22-alpine sh -c $cmd 2>&1
-    if ($LASTEXITCODE -ne 0) { return $false }
+    $script:probeContainerAttempted = $true
+    $runRes = Invoke-NativeCapture -FilePath "docker" -Arguments @("run", "-d", "--rm", "--name", $probeContainer, "--network", $DockerNetwork, "-p", "18090:8090", "node:22-alpine", "sh", "-c", $cmd)
+    if ($runRes.ExitCode -ne 0) { return $false }
     for ($i = 0; $i -lt 15; $i++) {
         Start-Sleep -Milliseconds 500
         try {
@@ -263,7 +287,12 @@ try {
                     $ackId = $pull.Json.receivedMessages[0].ackId
                     $ack = Invoke-FlociHttp -Method POST -Url "$BaseUrl/v1/projects/$ProjectId/subscriptions/$subName`:acknowledge" -Body @{ ackIds = @($ackId) }
                     $hasDlq = ($null -ne $sub.Json.deadLetterPolicy)
-                    $psNotes += "topics+DLQ sub (dlqEchoed=$hasDlq)+publish+pull+ack(HTTP $($ack.StatusCode)) OK"
+                    if (-not $ack.Ok) {
+                        $psOk = $false
+                        $psNotes += "ack FAIL HTTP $($ack.StatusCode): $($ack.Raw)"
+                    } else {
+                        $psNotes += "topics+DLQ sub (dlqEchoed=$hasDlq)+publish+pull+ack(HTTP $($ack.StatusCode)) OK"
+                    }
                 }
             }
             $null = Invoke-FlociHttp -Method DELETE -Url "$BaseUrl/v1/projects/$ProjectId/subscriptions/$subName"
@@ -301,12 +330,13 @@ try {
         if ($nodeExe) {
             $uri = [Uri]$BaseUrl
             $grpcScript = "const http2=require('http2');const c=http2.connect('$($uri.Scheme)://$($uri.Authority)');c.on('error',e=>{console.error(e.message);process.exit(2);});const r=c.request({':method':'POST',':path':'/google.firestore.v1.Firestore/GetDocument','content-type':'application/grpc','te':'trailers'});r.on('response',h=>{console.log('status='+h[':status']+' ct='+h['content-type']+' grpc-status='+h['grpc-status']+' grpc-message='+h['grpc-message']);c.close();});r.end(Buffer.from([0,0,0,0,0]));"
-            $grpcOut = & $nodeExe -e $grpcScript 2>&1
-            if ($LASTEXITCODE -eq 0 -and ($grpcOut -match "content-type=application/grpc|ct=application/grpc") -and ($grpcOut -match "grpc-status=5")) {
+            $grpcRes = Invoke-NativeCapture -FilePath $nodeExe -Arguments @("-e", $grpcScript)
+            $grpcOut = $grpcRes.Output
+            if ($grpcRes.ExitCode -eq 0 -and ($grpcOut -match "content-type=application/grpc|ct=application/grpc") -and ($grpcOut -match "grpc-status=5")) {
                 $fsOk = $true; $fsStatus = "PASS"
                 $fsNotes += "gRPC HTTP/2 GetDocument OK ($grpcOut); use FIRESTORE_EMULATOR_HOST=$($uri.Authority)"
             } else {
-                $fsNotes += "gRPC probe failed (exit=$LASTEXITCODE): $grpcOut"
+                $fsNotes += "gRPC probe failed (exit=$($grpcRes.ExitCode)): $grpcOut"
             }
         } else {
             $fsStatus = "STUB"
@@ -388,7 +418,7 @@ try {
             versionTemplate = @{ algorithm = "RSA_SIGN_PKCS1_2048_SHA256" }
         }
         if (-not $sk.Ok) {
-            $kmsNotes += "asymSignKey FAIL HTTP $($sk.StatusCode): $($sk.Raw)"
+            $kmsOk = $false; $kmsNotes += "asymSignKey FAIL HTTP $($sk.StatusCode): $($sk.Raw)"
         } else {
             $sha256 = [System.Security.Cryptography.SHA256]::Create()
             $digestB64 = [Convert]::ToBase64String($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("voucher-$suffix")))
@@ -398,7 +428,7 @@ try {
             if ($sig.Ok -and $sig.Json.signature) {
                 $kmsNotes += "asymmetricSign(v1) OK"
             } else {
-                $kmsNotes += "asymmetricSign FAIL HTTP $($sig.StatusCode): $($sig.Raw)"
+                $kmsOk = $false; $kmsNotes += "asymmetricSign FAIL HTTP $($sig.StatusCode): $($sig.Raw)"
             }
         }
         # MAC key probe
@@ -415,10 +445,10 @@ try {
             if ($ms.Ok -and $ms.Json.mac) {
                 $kmsNotes += "macSign(v1) OK"
             } else {
-                $kmsNotes += "macSign FAIL HTTP $($ms.StatusCode): $($ms.Raw)"
+                $kmsOk = $false; $kmsNotes += "macSign FAIL HTTP $($ms.StatusCode): $($ms.Raw)"
             }
         } else {
-            $kmsNotes += "macKey HTTP $($mk.StatusCode)"
+            $kmsOk = $false; $kmsNotes += "macKey FAIL HTTP $($mk.StatusCode): $($mk.Raw)"
         }
     }
     Add-Result "Cloud KMS" ($(if ($kmsOk) { "PASS" } else { "FAIL" })) ($kmsNotes -join "; ")
@@ -427,6 +457,7 @@ try {
     $saId = "ota-probe-$suffix"
     $iamNotes = @()
     $iamOk = $true
+    $iamStatus = "PASS"
     $sa = Invoke-FlociHttp -Method POST -Url "$BaseUrl/v1/projects/$ProjectId/serviceAccounts" -Body @{
         accountId = $saId
         serviceAccount = @{ displayName = "OTA Probe SA" }
@@ -505,6 +536,9 @@ try {
                     $runHit = [bool](Get-ProbeHits | Where-Object { $_.url -eq "/task/$suffix" })
                     $taskNotes += "delayed HTTP dispatch=NOT_FIRED after 15s (remaining tasks=$($list.Json.tasks.Count)); manual :run HTTP $($runTask.StatusCode) hit=$runHit"
                 }
+            } else {
+                $taskStatus = "STUB"
+                $taskNotes += "dispatchCheck=SKIPPED(echo-listener DOWN)"
             }
         }
         $null = Invoke-FlociHttp -Method DELETE -Url "$BaseUrl/v2/projects/$ProjectId/locations/$Location/queues/$queueName"
@@ -654,7 +688,11 @@ try {
             }
         }
         $gkeNotes += "finalStatus=$state"
-        $k3sContainers = & docker ps -a --format "{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}" | Where-Object { $_ -match "k3s|floci-gate|$gkeCluster|gke" }
+        $psRes = Invoke-NativeCapture -FilePath "docker" -Arguments @("ps", "-a", "--format", "{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}")
+        $k3sContainers = @()
+        if ($psRes.ExitCode -eq 0 -and $psRes.Output) {
+            $k3sContainers = ($psRes.Output -split '\r?\n') | Where-Object { $_ -match "k3s|floci-gate|$gkeCluster|gke" }
+        }
         if ($k3sContainers) {
             $gkeNotes += "backingContainers=$($k3sContainers -join ' || ')"
         } else {
@@ -666,8 +704,9 @@ try {
             $caB64 = $clusterObj.masterAuth.clusterCaCertificate
             $gkeNotes += "endpoint=$ep, version=$($clusterObj.currentMasterVersion), caLen=$($caB64.Length)"
             $apiUrl = if ($ep -match '^https?://') { "$ep/version" } else { "https://$ep/version" }
-            $k8sOut = & curl.exe -sSk -m 5 -w "`n%{http_code}" $apiUrl 2>&1
-            $k8sExit = $LASTEXITCODE
+            $k8sRes = Invoke-NativeCapture -FilePath "curl.exe" -Arguments @("-sSk", "-m", "5", "-w", "`n%{http_code}", $apiUrl)
+            $k8sExit = $k8sRes.ExitCode
+            $k8sOut = $k8sRes.Output
             $gkeNotes += "k8sProbe($apiUrl) exit=$k8sExit out=$($k8sOut -replace '\r?\n',' ')"
 
             if ($k8sExit -eq 0 -and ($k8sOut -match 'gitVersion|200|401|403')) {
@@ -678,9 +717,11 @@ try {
                 $caFile = [System.IO.Path]::GetTempFileName()
                 try {
                     [System.IO.File]::WriteAllBytes($caFile, [Convert]::FromBase64String($caB64))
-                    $caOut = & curl.exe -sS -m 5 --ssl-no-revoke --cacert $caFile -w "`n%{http_code}" $apiUrl 2>&1
-                    $caExit = $LASTEXITCODE
-                    $gkeNotes += "k8sCaProbe(--ssl-no-revoke) exit=$caExit"
+                    $caRes = Invoke-NativeCapture -FilePath "curl.exe" -Arguments @("-sS", "-m", "5", "--ssl-no-revoke", "--cacert", $caFile, "-w", "`n%{http_code}", $apiUrl)
+                    $gkeNotes += "k8sCaProbe(--ssl-no-revoke) exit=$($caRes.ExitCode)"
+                    if ($caRes.ExitCode -ne 0 -and $caRes.Output) {
+                        $gkeNotes += "k8sCaProbeOut=$($caRes.Output -replace '\r?\n',' ')"
+                    }
                 } catch {
                     $gkeNotes += "k8sCaProbe err=$_"
                 } finally {
@@ -700,8 +741,8 @@ try {
     Add-Result "GKE (HARD GATE)" ($(if ($gkeOk) { "PASS" } else { "FAIL" })) ($gkeNotes -join "; ")
 
 } finally {
-    if ($probeContainer) {
-        $null = & docker rm -f $probeContainer 2>&1
+    if ($probeContainerAttempted) {
+        $null = Invoke-NativeCapture -FilePath "docker" -Arguments @("rm", "-f", $probeContainer)
     }
 }
 
