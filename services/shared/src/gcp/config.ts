@@ -14,10 +14,13 @@ export interface GcpConfig {
   signerServiceAccount: string;
 }
 
+export const DEFAULT_FLOCI_TIMEOUT_MS = 10_000;
+
 export interface FlociHttpOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   headers?: Record<string, string>;
+  timeoutMs?: number;
 }
 
 /**
@@ -86,10 +89,12 @@ export async function flociFetchJson<T>(
     body = JSON.stringify(opts.body);
   }
 
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_FLOCI_TIMEOUT_MS;
   const response = await fetch(url, {
     method: opts.method ?? 'GET',
     headers,
     body,
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   const text = await response.text();

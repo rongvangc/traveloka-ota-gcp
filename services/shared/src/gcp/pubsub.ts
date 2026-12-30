@@ -14,6 +14,7 @@ export interface PubSubClient {
   subscribeBookingEvents(
     subscriptionName: string,
     handler: (msg: PubSubReceivedMessage) => Promise<void>,
+    onError?: (err: Error) => void,
   ): { close: () => Promise<void> };
   /** Raw @google-cloud/pubsub instance for advanced/admin operations. */
   raw: PubSub;
@@ -54,8 +55,25 @@ export function createPubSubClient(config: GcpConfig): PubSubClient {
     subscribeBookingEvents(
       subscriptionName: string,
       handler: (msg: PubSubReceivedMessage) => Promise<void>,
+      onError?: (err: Error) => void,
     ): { close: () => Promise<void> } {
       const subscription = pubsub.subscription(subscriptionName);
+
+      const handleError = (err: unknown) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        if (onError) {
+          onError(error);
+        } else {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              component: 'pubsub',
+              subscription: subscriptionName,
+              message: error.message,
+            }),
+          );
+        }
+      };
 
       const onMessage = (message: Message) => {
         void handler({
@@ -63,16 +81,22 @@ export function createPubSubClient(config: GcpConfig): PubSubClient {
           attributes: message.attributes ?? {},
           ack: () => message.ack(),
           nack: () => message.nack(),
-        }).catch(() => {
-          message.nack();
+        }).catch((err: unknown) => {
+          try {
+            handleError(err);
+          } finally {
+            message.nack();
+          }
         });
       };
 
       subscription.on('message', onMessage);
+      subscription.on('error', handleError);
 
       return {
         async close(): Promise<void> {
           subscription.removeListener('message', onMessage);
+          subscription.removeListener('error', handleError);
           await subscription.close();
         },
       };

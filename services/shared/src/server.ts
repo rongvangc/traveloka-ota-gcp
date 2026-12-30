@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance } from 'fastify';
+import type { FastifyInstance } from 'fastify';
 import { Counter, Histogram, Registry, collectDefaultMetrics } from 'prom-client';
 
 export interface ServiceAppOptions {
@@ -46,6 +46,14 @@ export function createServiceApp(opts: ServiceAppOptions): FastifyInstance {
     collectDefaultMetrics({ register: registry });
   }
   const { requestsTotal, requestDuration } = getOrCreateHttpMetrics(registry);
+
+  // Lazily require fastify so importing @ota/shared does not load http/https
+  // before initTelemetry() registers OpenTelemetry HttpInstrumentation.
+  const fastifyMod = require('fastify') as
+    | typeof import('fastify').default
+    | { default: typeof import('fastify').default };
+  const Fastify =
+    typeof fastifyMod === 'function' ? fastifyMod : fastifyMod.default;
 
   const app = Fastify({
     logger: {
