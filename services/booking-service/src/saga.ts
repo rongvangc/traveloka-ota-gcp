@@ -433,6 +433,7 @@ export async function runHoldSaga(params: RunHoldSagaParams): Promise<HoldSagaRe
 export async function confirmSupplierHolds(
   client: SupplierSagaClient,
   holds: SupplierHolds,
+  onLegConfirmed?: (updatedHolds: SupplierHolds) => Promise<void>,
 ): Promise<SupplierHolds> {
   const updated: SupplierHolds = { ...holds };
 
@@ -445,6 +446,9 @@ export async function confirmSupplierHolds(
       );
     }
     updated.hotelConfirmRef = hotelConfirm.supplierRef;
+    if (onLegConfirmed) {
+      await onLegConfirmed({ ...updated });
+    }
   }
 
   if (updated.flightHoldId && !updated.flightConfirmRef) {
@@ -456,6 +460,9 @@ export async function confirmSupplierHolds(
       );
     }
     updated.flightConfirmRef = flightConfirm.supplierRef;
+    if (onLegConfirmed) {
+      await onLegConfirmed({ ...updated });
+    }
   }
 
   return updated;

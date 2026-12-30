@@ -7,11 +7,13 @@ import {
   createServiceApp,
   type BookingEvent,
   type BookingRecord,
+  type BookingStatus,
   type Firestore,
   type KmsClient,
   type OfferSnapshot,
   type PubSubClient,
   type SecretCacheClient,
+  type SupplierHolds,
   type TasksClient,
 } from '@ota/shared';
 import {
@@ -31,6 +33,10 @@ export type SaveBookingWithIdempotencyResult =
   | { created: true; booking: BookingRecord }
   | { created: false; existingBookingId: string };
 
+export type TransitionBookingStatusResult =
+  | { transitioned: true; booking: BookingRecord }
+  | { transitioned: false; booking: BookingRecord | null };
+
 export interface BookingStore {
   getOffer(offerId: string): Promise<OfferSnapshot | null>;
   getBooking(bookingId: string): Promise<BookingRecord | null>;
@@ -39,6 +45,11 @@ export interface BookingStore {
     booking: BookingRecord,
   ): Promise<SaveBookingWithIdempotencyResult>;
   saveBooking(booking: BookingRecord): Promise<void>;
+  transitionBookingStatus(
+    bookingId: string,
+    expectedStatus: BookingStatus,
+    updatedBooking: BookingRecord,
+  ): Promise<TransitionBookingStatusResult>;
   findExpiredPendingBookings(nowIso: string): Promise<BookingRecord[]>;
 }
 
@@ -111,6 +122,26 @@ export function createFirestoreBookingStore(firestore: Firestore): BookingStore 
 
     async saveBooking(booking: BookingRecord): Promise<void> {
       await firestore.collection('bookings').doc(booking.bookingId).set(booking);
+    },
+
+    async transitionBookingStatus(
+      bookingId: string,
+      expectedStatus: BookingStatus,
+      updatedBooking: BookingRecord,
+    ): Promise<TransitionBookingStatusResult> {
+      const bookingRef = firestore.collection('bookings').doc(bookingId);
+      return firestore.runTransaction(async (tx) => {
+        const snap = await tx.get(bookingRef);
+        if (!snap.exists) {
+          return { transitioned: false as const, booking: null };
+        }
+        const current = snap.data() as BookingRecord;
+        if (current.status !== expectedStatus) {
+          return { transitioned: false as const, booking: current };
+        }
+        tx.set(bookingRef, updatedBooking);
+        return { transitioned: true as const, booking: updatedBooking };
+      });
     },
 
     async findExpiredPendingBookings(nowIso: string): Promise<BookingRecord[]> {
@@ -337,9 +368,13 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
     expiryTimers.clear();
   });
 
+  type TransitionLogger = SagaLogger & {
+    error: (obj: Record<string, unknown>, msg: string) => void;
+  };
+
   async function expireBookingUnlocked(
     bookingId: string,
-    logger: SagaLogger,
+    logger: TransitionLogger,
     fallbackTraceparent?: unknown,
   ): Promise<
     | { found: false }
@@ -361,15 +396,36 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
       };
     }
 
-    await cancelSupplierHolds(supplierClient, booking.supplierHolds, logger);
-
+    // Atomically claim PENDING_PAYMENT -> EXPIRED before cancelling holds so a concurrent
+    // /pay on another replica cannot confirm after cancel or overwrite CONFIRMED with EXPIRED.
     const updatedAt = new Date(now()).toISOString();
     const expiredBooking: BookingRecord = {
       ...booking,
       status: 'EXPIRED',
       updatedAt,
     };
-    await opts.store.saveBooking(expiredBooking);
+    const transitionResult = await opts.store.transitionBookingStatus(
+      bookingId,
+      'PENDING_PAYMENT',
+      expiredBooking,
+    );
+    if (!transitionResult.transitioned) {
+      if (!transitionResult.booking) {
+        return { found: false };
+      }
+      return {
+        found: true,
+        bookingId: transitionResult.booking.bookingId,
+        status: transitionResult.booking.status,
+        expired: false,
+      };
+    }
+
+    await cancelSupplierHolds(
+      supplierClient,
+      transitionResult.booking.supplierHolds,
+      logger,
+    );
     metrics.bookingsTotal.inc({ status: 'EXPIRED', type: expiredBooking.type });
 
     const event = buildBookingEvent(
@@ -378,7 +434,15 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
       updatedAt,
       fallbackTraceparent,
     );
-    await opts.pubsub.publishBookingEvent(event);
+    try {
+      await opts.pubsub.publishBookingEvent(event);
+    } catch (err) {
+      logger.error(
+        { err, bookingId: expiredBooking.bookingId, eventType: event.eventType },
+        'Failed to publish booking event after status transition',
+      );
+      throw err;
+    }
 
     return {
       found: true,
@@ -390,7 +454,7 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
 
   function expireBooking(
     bookingId: string,
-    logger: SagaLogger,
+    logger: TransitionLogger,
     fallbackTraceparent?: unknown,
   ) {
     return withLock(bookingLocks, bookingId, () =>
@@ -573,7 +637,26 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
         expiresAt,
       };
 
-      const saveResult = await opts.store.saveBookingWithIdempotency(pendingRecord);
+      let saveResult: SaveBookingWithIdempotencyResult;
+      try {
+        saveResult = await opts.store.saveBookingWithIdempotency(pendingRecord);
+      } catch (err) {
+        const cancelResult = await cancelSupplierHolds(
+          supplierClient,
+          sagaResult.supplierHolds,
+          request.log,
+        );
+        request.log.error(
+          {
+            err,
+            bookingId,
+            supplierHolds: sagaResult.supplierHolds,
+            cancelErrors: cancelResult.errors,
+          },
+          'Failed to persist PENDING_PAYMENT booking after acquiring holds; attempted hold cancellation',
+        );
+        throw err;
+      }
       if (!saveResult.created) {
         // Cross-replica race: release the duplicate holds and return the winning booking.
         await cancelSupplierHolds(supplierClient, sagaResult.supplierHolds, request.log);
@@ -660,11 +743,27 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
           });
         }
 
-        let confirmedHolds;
+        let latestBooking: BookingRecord = booking;
+        let confirmedHolds: SupplierHolds;
         try {
           confirmedHolds = await confirmSupplierHolds(
             supplierClient,
             booking.supplierHolds,
+            async (updatedHolds) => {
+              const partialUpdate: BookingRecord = {
+                ...latestBooking,
+                supplierHolds: updatedHolds,
+                updatedAt: new Date(now()).toISOString(),
+              };
+              const partialTransition = await opts.store.transitionBookingStatus(
+                bookingId,
+                'PENDING_PAYMENT',
+                partialUpdate,
+              );
+              if (partialTransition.booking) {
+                latestBooking = partialTransition.booking;
+              }
+            },
           );
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
@@ -675,21 +774,49 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
           return reply.code(502).send({
             error: 'Bad Gateway',
             bookingId: booking.bookingId,
-            status: booking.status,
+            status: latestBooking.status,
             message,
           });
         }
 
-        clearExpiryTimer(bookingId);
-
         const updatedAt = new Date(now()).toISOString();
         const confirmedBooking: BookingRecord = {
-          ...booking,
+          ...latestBooking,
           status: 'CONFIRMED',
           supplierHolds: confirmedHolds,
           updatedAt,
         };
-        await opts.store.saveBooking(confirmedBooking);
+        const transitionResult = await opts.store.transitionBookingStatus(
+          bookingId,
+          'PENDING_PAYMENT',
+          confirmedBooking,
+        );
+        if (!transitionResult.transitioned) {
+          if (!transitionResult.booking) {
+            return reply.code(404).send({
+              error: 'Not Found',
+              message: 'Booking not found',
+            });
+          }
+          if (
+            transitionResult.booking.status === 'CONFIRMED' ||
+            transitionResult.booking.status === 'FULFILLED'
+          ) {
+            clearExpiryTimer(bookingId);
+            return reply.code(200).send({
+              bookingId: transitionResult.booking.bookingId,
+              status: transitionResult.booking.status,
+            });
+          }
+          return reply.code(409).send({
+            error: 'Conflict',
+            bookingId: transitionResult.booking.bookingId,
+            status: transitionResult.booking.status,
+            message: `Cannot pay booking in status ${transitionResult.booking.status}`,
+          });
+        }
+
+        clearExpiryTimer(bookingId);
         metrics.bookingsTotal.inc({
           status: 'CONFIRMED',
           type: confirmedBooking.type,
@@ -701,7 +828,20 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
           updatedAt,
           request.headers.traceparent,
         );
-        await opts.pubsub.publishBookingEvent(event);
+        try {
+          await opts.pubsub.publishBookingEvent(event);
+        } catch (err) {
+          request.log.error(
+            { err, bookingId: confirmedBooking.bookingId, eventType: event.eventType },
+            'Failed to publish booking event after status transition',
+          );
+          return reply.code(502).send({
+            error: 'Bad Gateway',
+            bookingId: confirmedBooking.bookingId,
+            status: 'CONFIRMED',
+            message: 'Booking confirmed, but failed to publish booking.confirmed event',
+          });
+        }
 
         return reply.code(200).send({
           bookingId: confirmedBooking.bookingId,

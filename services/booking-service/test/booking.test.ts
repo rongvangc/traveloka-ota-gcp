@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   BookingEvent,
   BookingRecord,
+  BookingStatus,
   EnqueueBookingExpiryParams,
   OfferSnapshot,
 } from '@ota/shared';
@@ -93,6 +94,22 @@ function createMemoryStore(initialOffers: OfferSnapshot[] = []) {
     },
     async saveBooking(booking: BookingRecord): Promise<void> {
       bookings.set(booking.bookingId, structuredClone(booking));
+    },
+    async transitionBookingStatus(
+      bookingId: string,
+      expectedStatus: BookingStatus,
+      updatedBooking: BookingRecord,
+    ) {
+      const current = bookings.get(bookingId);
+      if (!current) {
+        return { transitioned: false as const, booking: null };
+      }
+      if (current.status !== expectedStatus) {
+        return { transitioned: false as const, booking: structuredClone(current) };
+      }
+      const next = structuredClone(updatedBooking);
+      bookings.set(bookingId, next);
+      return { transitioned: true as const, booking: structuredClone(next) };
     },
     async findExpiredPendingBookings(nowIso: string): Promise<BookingRecord[]> {
       const cutoff = Date.parse(nowIso);
@@ -904,5 +921,203 @@ describe('booking-service', () => {
     expect(payRes.statusCode).toBe(200);
     expect(h.publishedEvents).toHaveLength(1);
     expect(h.publishedEvents[0]?.traceparent).toBe(traceparent);
+  });
+
+  it('cancels acquired supplier holds when saveBookingWithIdempotency throws', async () => {
+    const h = createHarness();
+    appsToClose.push(h.app);
+
+    const origSave = h.store.saveBookingWithIdempotency.bind(h.store);
+    const saveSpy = vi
+      .spyOn(h.store, 'saveBookingWithIdempotency')
+      .mockRejectedValueOnce(new Error('firestore unavailable'));
+
+    const res = await h.app.inject({
+      method: 'POST',
+      url: '/api/v1/bookings',
+      headers: { 'Idempotency-Key': 'idem-save-throw' },
+      payload: { offerId: 'off-combo-1', guest: makeGuestPayload() },
+    });
+
+    expect(res.statusCode).toBe(500);
+    expect(h.calls.map((c) => c.url)).toEqual([
+      `${BASE_URL}/hotels/hold`,
+      `${BASE_URL}/flights/hold`,
+      `${BASE_URL}/hotels/cancel`,
+      `${BASE_URL}/flights/cancel`,
+    ]);
+    expect(h.bookings.size).toBe(0);
+    expect(h.tasks.enqueueBookingExpiry).not.toHaveBeenCalled();
+
+    saveSpy.mockImplementation(origSave);
+  });
+
+  it('persists hotelConfirmRef on partial confirm failure so /pay retry skips already-confirmed hotel leg', async () => {
+    let flightConfirmAttempts = 0;
+    const h = createHarness({
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const body =
+          typeof init?.body === 'string'
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {};
+        if (url === `${BASE_URL}/hotels/hold`) {
+          return jsonResponse({ holdId: 'htl-hold-p1', status: 'HELD', supplierRef: 'HTL-P1', expiresAt: new Date(BASE_NOW + 900_000).toISOString() }, 201);
+        }
+        if (url === `${BASE_URL}/flights/hold`) {
+          return jsonResponse({ holdId: 'flt-hold-p1', status: 'HELD', supplierRef: 'FLT-P1', expiresAt: new Date(BASE_NOW + 900_000).toISOString() }, 201);
+        }
+        if (url === `${BASE_URL}/hotels/confirm`) {
+          h.calls.push({ url, method: 'POST', body });
+          return jsonResponse({ holdId: body.holdId, status: 'CONFIRMED', supplierRef: 'HTL-CONF-P1' });
+        }
+        if (url === `${BASE_URL}/flights/confirm`) {
+          h.calls.push({ url, method: 'POST', body });
+          flightConfirmAttempts += 1;
+          if (flightConfirmAttempts === 1) {
+            return jsonResponse({ error: 'temporary flight outage' }, 503);
+          }
+          return jsonResponse({ holdId: body.holdId, status: 'CONFIRMED', supplierRef: 'FLT-CONF-P1' });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+    appsToClose.push(h.app);
+
+    const createRes = await h.app.inject({
+      method: 'POST',
+      url: '/api/v1/bookings',
+      headers: { 'Idempotency-Key': 'idem-partial-confirm' },
+      payload: { offerId: 'off-combo-1', guest: makeGuestPayload() },
+    });
+    const { bookingId } = createRes.json();
+
+    const payFail = await h.app.inject({
+      method: 'POST',
+      url: `/api/v1/bookings/${bookingId}/pay`,
+    });
+    expect(payFail.statusCode).toBe(502);
+    expect(h.bookings.get(bookingId)?.status).toBe('PENDING_PAYMENT');
+    expect(h.bookings.get(bookingId)?.supplierHolds.hotelConfirmRef).toBe('HTL-CONF-P1');
+    expect(h.bookings.get(bookingId)?.supplierHolds.flightConfirmRef).toBeUndefined();
+    expect(h.publishedEvents).toHaveLength(0);
+
+    // Retry /pay: must NOT re-call /hotels/confirm, only /flights/confirm.
+    h.calls.length = 0;
+    const payRetry = await h.app.inject({
+      method: 'POST',
+      url: `/api/v1/bookings/${bookingId}/pay`,
+    });
+    expect(payRetry.statusCode).toBe(200);
+    expect(payRetry.json()).toEqual({
+      bookingId,
+      status: 'CONFIRMED',
+      supplierHolds: {
+        hotelHoldId: 'htl-hold-p1',
+        flightHoldId: 'flt-hold-p1',
+        hotelConfirmRef: 'HTL-CONF-P1',
+        flightConfirmRef: 'FLT-CONF-P1',
+      },
+    });
+    expect(h.calls.map((c) => c.url)).toEqual([`${BASE_URL}/flights/confirm`]);
+    expect(h.publishedEvents).toHaveLength(1);
+    expect(h.publishedEvents[0]?.eventType).toBe('booking.confirmed');
+  });
+
+  it('prevents cross-replica CONFIRMED/EXPIRED races via atomic transitionBookingStatus and preserves CONFIRMED if publish fails', async () => {
+    const h = createHarness();
+    appsToClose.push(h.app);
+
+    const createRes = await h.app.inject({
+      method: 'POST',
+      url: '/api/v1/bookings',
+      headers: { 'Idempotency-Key': 'idem-atomic-race' },
+      payload: { offerId: 'off-combo-1', guest: makeGuestPayload() },
+    });
+    const { bookingId } = createRes.json();
+
+    // Simulate another replica marking the booking CONFIRMED right before /expire commits.
+    const origTransition = h.store.transitionBookingStatus.bind(h.store);
+    const expireRaceSpy = vi
+      .spyOn(h.store, 'transitionBookingStatus')
+      .mockImplementationOnce(async (id, _expected, _updated) => {
+        const current = h.bookings.get(id)!;
+        const confirmedByPeer: BookingRecord = {
+          ...current,
+          status: 'CONFIRMED',
+          supplierHolds: {
+            ...current.supplierHolds,
+            hotelConfirmRef: 'HTL-PEER',
+            flightConfirmRef: 'FLT-PEER',
+          },
+        };
+        h.bookings.set(id, confirmedByPeer);
+        return { transitioned: false, booking: structuredClone(confirmedByPeer) };
+      });
+
+    h.calls.length = 0;
+    const expireRes = await h.app.inject({
+      method: 'POST',
+      url: `/internal/bookings/${bookingId}/expire`,
+    });
+    expect(expireRes.statusCode).toBe(200);
+    expect(expireRes.json()).toEqual({
+      bookingId,
+      status: 'CONFIRMED',
+      expired: false,
+    });
+    expect(h.bookings.get(bookingId)?.status).toBe('CONFIRMED');
+    expect(h.calls).toHaveLength(0);
+    expect(h.publishedEvents).toHaveLength(0);
+    expireRaceSpy.mockImplementation(origTransition);
+
+    // Simulate /pay losing atomic transition to EXPIRED from another replica.
+    const createRes2 = await h.app.inject({
+      method: 'POST',
+      url: '/api/v1/bookings',
+      headers: { 'Idempotency-Key': 'idem-atomic-pay-lose' },
+      payload: { offerId: 'off-combo-1', guest: makeGuestPayload() },
+    });
+    const bk2 = createRes2.json().bookingId;
+
+    const payRaceSpy = vi
+      .spyOn(h.store, 'transitionBookingStatus')
+      .mockImplementation(async (id, expected, updated) => {
+        if (updated.status === 'CONFIRMED') {
+          const current = h.bookings.get(id)!;
+          const expiredByPeer: BookingRecord = { ...current, status: 'EXPIRED' };
+          h.bookings.set(id, expiredByPeer);
+          return { transitioned: false, booking: structuredClone(expiredByPeer) };
+        }
+        return origTransition(id, expected, updated);
+      });
+
+    const payLoseRes = await h.app.inject({
+      method: 'POST',
+      url: `/api/v1/bookings/${bk2}/pay`,
+    });
+    expect(payLoseRes.statusCode).toBe(409);
+    expect(payLoseRes.json().status).toBe('EXPIRED');
+    expect(h.bookings.get(bk2)?.status).toBe('EXPIRED');
+    expect(h.publishedEvents).toHaveLength(0);
+    payRaceSpy.mockImplementation(origTransition);
+
+    // Simulate Pub/Sub publish failure after atomic transition to CONFIRMED: returns 502 without rolling back.
+    const createRes3 = await h.app.inject({
+      method: 'POST',
+      url: '/api/v1/bookings',
+      headers: { 'Idempotency-Key': 'idem-pub-fail' },
+      payload: { offerId: 'off-combo-1', guest: makeGuestPayload() },
+    });
+    const bk3 = createRes3.json().bookingId;
+    h.pubsub.publishBookingEvent.mockRejectedValueOnce(new Error('pubsub down'));
+
+    const payPubFail = await h.app.inject({
+      method: 'POST',
+      url: `/api/v1/bookings/${bk3}/pay`,
+    });
+    expect(payPubFail.statusCode).toBe(502);
+    expect(payPubFail.json().status).toBe('CONFIRMED');
+    expect(h.bookings.get(bk3)?.status).toBe('CONFIRMED');
   });
 });
