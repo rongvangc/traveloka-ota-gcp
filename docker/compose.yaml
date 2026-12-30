@@ -1,0 +1,26 @@
+services:
+  floci-gcp:
+    image: floci/floci-gcp:latest
+    container_name: ota-floci-gcp
+    ports:
+      - "4588:4588"
+    environment:
+      FLOCI_GCP_PORT: "4588"
+      FLOCI_GCP_DEFAULT_PROJECT_ID: "floci-local"
+      FLOCI_GCP_STORAGE_MODE: "persistent"
+      FLOCI_GCP_STORAGE_PERSISTENT_PATH: "/app/data"
+      FLOCI_GCP_HOSTNAME: "floci-gcp"
+      FLOCI_GCP_BASE_URL: "http://floci-gcp:4588"
+    volumes:
+      - floci-gcp-data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  floci-gcp-data:

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.terraform/
+*.tfstate*
+.env
+coverage/
+*.log
+.kube/
+.superpowers/
