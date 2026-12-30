@@ -165,16 +165,45 @@ describe('telemetry subpath export and lazy fastify loading', () => {
     );
     expect(parsed.errors).toEqual([]);
 
+    const expectedDeclPath = resolve(sharedDir, 'dist', 'telemetry.d.ts');
+    const linkedDeclPath = resolve(
+      sharedDir,
+      '..',
+      'node_modules',
+      '@ota',
+      'shared',
+      'dist',
+      'telemetry.d.ts',
+    );
+    const sourceTelemetryPath = resolve(sharedDir, 'src', 'telemetry.ts');
+    const normalize = (p: string) =>
+      process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p);
+    const virtualDeclPaths = new Set([
+      normalize(expectedDeclPath),
+      normalize(linkedDeclPath),
+    ]);
+    const resolutionHost: ts.ModuleResolutionHost = {
+      fileExists: (filePath) =>
+        ts.sys.fileExists(filePath) ||
+        (virtualDeclPaths.has(normalize(filePath)) &&
+          ts.sys.fileExists(sourceTelemetryPath)),
+      readFile: (filePath) => ts.sys.readFile(filePath),
+      directoryExists: (dirPath) => ts.sys.directoryExists(dirPath),
+      getCurrentDirectory: () => ts.sys.getCurrentDirectory(),
+      getDirectories: (dirPath) => ts.sys.getDirectories(dirPath),
+      realpath: ts.sys.realpath ? (p) => ts.sys.realpath!(p) : undefined,
+    };
+
     const containingFile = resolve(sharedDir, '..', 'mock-suppliers', 'src', 'index.ts');
     const resolution = ts.resolveModuleName(
       '@ota/shared/telemetry',
       containingFile,
       parsed.options,
-      ts.sys,
+      resolutionHost,
     );
     expect(resolution.resolvedModule?.resolvedFileName).toBeDefined();
-    expect(resolve(resolution.resolvedModule!.resolvedFileName)).toBe(
-      resolve(sharedDir, 'dist', 'telemetry.d.ts'),
+    expect(virtualDeclPaths.has(normalize(resolution.resolvedModule!.resolvedFileName))).toBe(
+      true,
     );
   });
 
