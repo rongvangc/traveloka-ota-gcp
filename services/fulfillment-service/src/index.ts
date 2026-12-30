@@ -31,6 +31,8 @@ async function main(): Promise<void> {
       'booking-events-fulfillment';
 
     const gcp = createGcpClients();
+    const inFlight = new Set<Promise<void>>();
+    const drainTimeoutMs = 10_000;
     let ready = false;
     let subscriber: { close: () => Promise<void> } | undefined;
 
@@ -53,6 +55,30 @@ async function main(): Promise<void> {
           await subscriber.close();
         } catch (err) {
           app.log.error({ err }, 'Error closing Pub/Sub subscriber');
+        }
+      }
+      if (inFlight.size > 0) {
+        app.log.info(
+          { inFlightCount: inFlight.size },
+          'Draining in-flight fulfillment messages before closing GCP clients',
+        );
+        let drainTimer: NodeJS.Timeout | undefined;
+        const timeoutPromise = new Promise<'timeout'>((resolve) => {
+          drainTimer = setTimeout(() => resolve('timeout'), drainTimeoutMs);
+          drainTimer.unref?.();
+        });
+        const outcome = await Promise.race([
+          Promise.allSettled(Array.from(inFlight)).then(() => 'drained' as const),
+          timeoutPromise,
+        ]);
+        if (drainTimer) {
+          clearTimeout(drainTimer);
+        }
+        if (outcome === 'timeout' && inFlight.size > 0) {
+          app.log.warn(
+            { remainingCount: inFlight.size, timeoutMs: drainTimeoutMs },
+            'Timed out waiting for in-flight fulfillment messages to drain',
+          );
         }
       }
       try {
@@ -85,7 +111,13 @@ async function main(): Promise<void> {
 
     subscriber = gcp.pubsub.subscribeBookingEvents(
       subscriptionName,
-      (msg) => processor.handleMessage(msg),
+      (msg) => {
+        const task = processor.handleMessage(msg).finally(() => {
+          inFlight.delete(task);
+        });
+        inFlight.add(task);
+        return task;
+      },
       (err) => {
         app.log.error({ err, subscriptionName }, 'Pub/Sub subscription error');
       },

@@ -19,7 +19,7 @@ flowchart LR
 | Job | Mục đích | Điểm kỹ thuật đáng chú ý |
 |---|---|---|
 | **`lint-and-unit`** | Kiểm tra chất lượng code TypeScript | `Node 24`, cache `services/package-lock.json`, chạy `npm ci`, `typecheck`, `test:unit`, `build`. |
-| **`integration-and-iac`** | Kiểm thử IaC + tích hợp GCP thật | Dùng `services: floci-gcp` (`floci/floci-gcp:latest`, port `4588:4588`, `FLOCI_GCP_STORAGE_MODE=memory`), đợi `/_floci/health`, cài Terraform `1.11.4`, chạy `fmt -check`, `init -upgrade`, `validate`, `apply -auto-approve -var="enable_gke=false"`, rồi chạy `npm run test:integration`! |
+| **`integration-and-iac`** | Kiểm thử IaC + tích hợp GCP thật | Dùng `services: floci-gcp` (`floci/floci-gcp:latest`, port `4588:4588`, `FLOCI_GCP_STORAGE_MODE=memory`), đợi `/_floci/health`, cài Terraform `1.11.4`, chạy `fmt -check`, `init`, `validate`, `apply -auto-approve -var="enable_gke=false"`, rồi chạy `npm run test:integration`! |
 | **`k8s-validate`** | Xác thực manifest Kustomize thuần (không Helm) | Cài `kubectl` + `kubeconform v0.6.7`, render và kiểm tra schema cả 3 đích: `k8s/overlays/floci-gke`, `k8s/overlays/ci`, `k8s/observability`. |
 | **`build-and-push`** | Build & đẩy Docker image lên **public GHCR** | Chỉ chạy khi `push` lên `refs/heads/main` sau khi cả 3 job trên pass; cấp quyền `packages: write`; dùng `matrix` cho 4 services; cache layer qua GitHub Actions (`type=gha`); đẩy 2 tags `:sha-${{ github.sha }}` và `:latest` tới `ghcr.io/rongvangc/ota-<service>`. |
 

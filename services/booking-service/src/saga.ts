@@ -277,7 +277,6 @@ export interface RunHoldSagaParams {
   hotelItemId?: string;
   flightItemId?: string;
   guestName: string;
-  simulateFailure?: boolean;
   logger?: SagaLogger;
 }
 
@@ -335,8 +334,7 @@ async function compensateHotelHold(
 }
 
 export async function runHoldSaga(params: RunHoldSagaParams): Promise<HoldSagaResult> {
-  const { client, offer, hotelItemId, flightItemId, guestName, simulateFailure, logger } =
-    params;
+  const { client, offer, hotelItemId, flightItemId, guestName, logger } = params;
   const supplierHolds: SupplierHolds = {};
 
   if (hotelItemId) {
@@ -360,26 +358,6 @@ export async function runHoldSaga(params: RunHoldSagaParams): Promise<HoldSagaRe
   }
 
   if (flightItemId) {
-    if (simulateFailure) {
-      const simErr = 'Simulated flight hold failure';
-      if (supplierHolds.hotelHoldId) {
-        return compensateHotelHold(
-          client,
-          supplierHolds.hotelHoldId,
-          simErr,
-          supplierHolds,
-          logger,
-        );
-      }
-      return {
-        ok: false,
-        status: 'FAILED_COMPENSATED',
-        compensationAttempted: false,
-        supplierHolds,
-        error: simErr,
-      };
-    }
-
     try {
       const flightHold = await client.hold('flight', {
         itemId: flightItemId,
@@ -407,24 +385,6 @@ export async function runHoldSaga(params: RunHoldSagaParams): Promise<HoldSagaRe
         error: flightError,
       };
     }
-  } else if (simulateFailure) {
-    const simErr = 'Simulated booking hold failure';
-    if (supplierHolds.hotelHoldId) {
-      return compensateHotelHold(
-        client,
-        supplierHolds.hotelHoldId,
-        simErr,
-        supplierHolds,
-        logger,
-      );
-    }
-    return {
-      ok: false,
-      status: 'FAILED_COMPENSATED',
-      compensationAttempted: false,
-      supplierHolds,
-      error: simErr,
-    };
   }
 
   return { ok: true, supplierHolds };

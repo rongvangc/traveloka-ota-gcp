@@ -87,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           terraform fmt -check -recursive ../..
-          terraform init -upgrade
+          terraform init
           terraform validate
           terraform apply -auto-approve -var="enable_gke=false"
 

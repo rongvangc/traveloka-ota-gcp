@@ -192,12 +192,14 @@ try {
             throw "Pay failed: HTTP $($payResp.StatusCode) $($payResp.Raw)"
         }
 
+        $bookingPoll = $null
         $bookingView = $null
         $deadline = [DateTime]::UtcNow.AddSeconds($FulfillmentTimeoutSec)
         while ([DateTime]::UtcNow -lt $deadline) {
             Start-Sleep -Seconds 1
             $poll = Invoke-Api -Method GET -Url "$BookingUrl/api/v1/bookings/$happyBookingId"
             if ($poll.Ok -and $poll.Json.status -eq "FULFILLED") {
+                $bookingPoll = $poll
                 $bookingView = $poll.Json
                 break
             }
@@ -206,7 +208,7 @@ try {
             $last = Invoke-Api -Method GET -Url "$BookingUrl/api/v1/bookings/$happyBookingId"
             throw "Booking $happyBookingId did not reach FULFILLED within ${FulfillmentTimeoutSec}s (last=$($last.Raw))"
         }
-        if ($bookingView.Raw -match $rawPassport -or $null -ne $bookingView.guest.passportCiphertext) {
+        if ($bookingPoll.Raw -match [Regex]::Escape($rawPassport) -or $bookingPoll.Raw -match '"passportCiphertext"' -or $null -ne $bookingView.guest.passportCiphertext) {
             throw "PII leak detected in GET /api/v1/bookings/$happyBookingId"
         }
         if ($bookingView.guest.passportMasked -ne $expectedMasked) {
@@ -226,26 +228,27 @@ try {
         $encodedObj = [Uri]::EscapeDataString($objectPath)
         $gcsDl = Invoke-Api -Method GET -Url "$FlociUrl/storage/v1/b/$VoucherBucket/o/$encodedObj`?alt=media" -Headers $flociHeaders -TimeoutSec 15
 
-        $voucherResp = if ($signedDl.Ok -and $signedDl.Json) { $signedDl } else { $gcsDl }
-        $downloadSource = if ($signedDl.Ok -and $signedDl.Json) { "signedUrl+gcs" } else { "gcs(signedUrl=HTTP $($signedDl.StatusCode))" }
+        if (-not $signedDl.Ok -or -not $signedDl.Json) {
+            throw "Signed URL voucher download failed: HTTP $($signedDl.StatusCode) $($signedDl.Raw)"
+        }
         if (-not $gcsDl.Ok -or -not $gcsDl.Json) {
             throw "GCS voucher download failed: HTTP $($gcsDl.StatusCode) $($gcsDl.Raw)"
         }
-        if ($voucherResp.Json.passportMasked -ne $expectedMasked) {
-            throw "Voucher passportMasked mismatch: '$($voucherResp.Json.passportMasked)'"
+        if ($signedDl.Json.passportMasked -ne $expectedMasked -or $gcsDl.Json.passportMasked -ne $expectedMasked) {
+            throw "Voucher passportMasked mismatch: signed='$($signedDl.Json.passportMasked)' gcs='$($gcsDl.Json.passportMasked)'"
         }
-        if ($voucherResp.Raw -match $rawPassport) {
-            throw "Raw passport leaked inside GCS voucher JSON!"
+        if ($signedDl.Raw -match [Regex]::Escape($rawPassport) -or $gcsDl.Raw -match [Regex]::Escape($rawPassport)) {
+            throw "Raw passport leaked inside voucher JSON!"
         }
-        if ($voucherResp.Json.bookingId -ne $happyBookingId) {
-            throw "Voucher bookingId mismatch: '$($voucherResp.Json.bookingId)'"
+        if ($signedDl.Json.bookingId -ne $happyBookingId -or $gcsDl.Json.bookingId -ne $happyBookingId) {
+            throw "Voucher bookingId mismatch: signed='$($signedDl.Json.bookingId)' gcs='$($gcsDl.Json.bookingId)'"
         }
         # Verify signed URL carries a V4 signature parameter
         if ($signedUrl -notmatch "X-Goog-Signature=[0-9a-fA-F]+") {
             throw "Voucher signedUrl missing X-Goog-Signature"
         }
 
-        Record-Scenario -Name "1. Happy-path combo + voucher" -Passed $true -Detail "bookingId=$happyBookingId status=FULFILLED idempotent=OK passportMasked=$expectedMasked sigLen=$($signature.Length) dl=$downloadSource"
+        Record-Scenario -Name "1. Happy-path combo + voucher" -Passed $true -Detail "bookingId=$happyBookingId status=FULFILLED idempotent=OK passportMasked=$expectedMasked sigLen=$($signature.Length) dl=signedUrl+gcs"
     } catch {
         Record-Scenario -Name "1. Happy-path combo + voucher" -Passed $false -Detail "$_"
     }
@@ -351,13 +354,12 @@ try {
     }
 
     # -------------------------------------------------------------------------
-    # Scenario 5: Poison-pill message -> fulfillment-service nacks -> DLQ
-    # Note: booking-service (Task 5) intercepts simulateFailure=true at hold time
-    # and returns 502 FAILED_COMPENSATED, so we publish a poison-pill event for a
-    # non-existent bookingId directly to booking-events to exercise fulfillment-service
-    # Firestore lookup failure -> nack -> retry -> booking-events-dlq end-to-end.
+    # Scenario 5: simulateFailure=true booking -> /pay -> fulfillment-service nacks 5x -> DLQ
     # -------------------------------------------------------------------------
     try {
+        if (-not $comboOfferId) {
+            throw "No combo offerId available from Scenario 1"
+        }
         $subCreate = Invoke-Api -Method PUT -Url "$FlociUrl/v1/projects/$ProjectId/subscriptions/$probeSub" -Headers $flociHeaders -Body @{
             topic              = "projects/$ProjectId/topics/$DlqTopic"
             ackDeadlineSeconds = 10
@@ -367,30 +369,23 @@ try {
         }
         $probeSubCreated = $true
 
-        $poisonBookingId = "bk-poison-$runId"
-        $poisonEvent = @{
-            eventId     = "evt-poison-$runId"
-            eventType   = "booking.confirmed"
-            bookingId   = $poisonBookingId
-            bookingType = "combo"
-            occurredAt  = [DateTime]::UtcNow.ToString("o")
-        } | ConvertTo-Json -Compress
-        $poisonB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($poisonEvent))
-        $pubResp = Invoke-Api -Method POST -Url "$FlociUrl/v1/projects/$ProjectId/topics/$BookingTopic`:publish" -Headers $flociHeaders -Body @{
-            messages = @(
-                @{
-                    data       = $poisonB64
-                    attributes = @{
-                        eventId     = "evt-poison-$runId"
-                        eventType   = "booking.confirmed"
-                        bookingId   = $poisonBookingId
-                        bookingType = "combo"
-                    }
-                }
-            )
+        $poisonCreate = Invoke-Api -Method POST -Url "$BookingUrl/api/v1/bookings" -Headers @{ "Idempotency-Key" = "e2e-dlq-$runId" } -Body @{
+            offerId         = $comboOfferId
+            simulateFailure = $true
+            guest           = @{
+                fullName       = "Pham Minh Duc"
+                email          = "duc.pham.$runId@example.com"
+                passportNumber = "VN44556677"
+            }
         }
-        if (-not $pubResp.Ok) {
-            throw "Failed to publish poison-pill event to $BookingTopic`: HTTP $($pubResp.StatusCode) $($pubResp.Raw)"
+        if ($poisonCreate.StatusCode -ne 201 -or $poisonCreate.Json.status -ne "PENDING_PAYMENT") {
+            throw "Create simulateFailure booking failed: HTTP $($poisonCreate.StatusCode) $($poisonCreate.Raw)"
+        }
+        $poisonBookingId = $poisonCreate.Json.bookingId
+
+        $poisonPay = Invoke-Api -Method POST -Url "$BookingUrl/api/v1/bookings/$poisonBookingId/pay"
+        if ($poisonPay.StatusCode -ne 200 -or $poisonPay.Json.status -ne "CONFIRMED") {
+            throw "Pay simulateFailure booking failed: HTTP $($poisonPay.StatusCode) $($poisonPay.Raw)"
         }
 
         $dlqFound = $false

@@ -34,13 +34,20 @@ const bookingEventSchema = z.object({
   traceparent: z.string().min(1).optional(),
 });
 
+export type MarkFulfilledResult =
+  | { transitioned: true }
+  | {
+      transitioned: false;
+      reason: 'already_fulfilled' | 'invalid_status' | 'not_found';
+    };
+
 export interface FulfillmentBookingStore {
   getBooking(bookingId: string): Promise<BookingRecord | null>;
   markFulfilled(
     bookingId: string,
     voucher: VoucherMetadata,
     updatedAt: string,
-  ): Promise<void>;
+  ): Promise<MarkFulfilledResult>;
 }
 
 export interface FulfillmentLogger {
@@ -141,11 +148,32 @@ export function createFirestoreFulfillmentStore(
       bookingId: string,
       voucher: VoucherMetadata,
       updatedAt: string,
-    ): Promise<void> {
-      await firestore.collection('bookings').doc(bookingId).update({
-        status: 'FULFILLED',
-        voucher,
-        updatedAt,
+    ): Promise<MarkFulfilledResult> {
+      const bookingRef = firestore.collection('bookings').doc(bookingId);
+      return firestore.runTransaction(async (tx) => {
+        const snap = await tx.get(bookingRef);
+        if (!snap.exists) {
+          return { transitioned: false as const, reason: 'not_found' as const };
+        }
+        const current = snap.data() as BookingRecord;
+        if (current.status === 'FULFILLED') {
+          return {
+            transitioned: false as const,
+            reason: 'already_fulfilled' as const,
+          };
+        }
+        if (current.status !== 'CONFIRMED') {
+          return {
+            transitioned: false as const,
+            reason: 'invalid_status' as const,
+          };
+        }
+        tx.update(bookingRef, {
+          status: 'FULFILLED',
+          voucher,
+          updatedAt,
+        });
+        return { transitioned: true as const };
       });
     },
   };
@@ -261,6 +289,21 @@ export function createFulfillmentProcessor(
               return;
             }
 
+            if (booking.status !== 'CONFIRMED') {
+              messagesTotal.inc({ outcome: 'ignored_event' });
+              deps.logger.warn(
+                {
+                  bookingId: booking.bookingId,
+                  eventId: event.eventId,
+                  status: booking.status,
+                },
+                'Ignoring booking.confirmed event for booking not in CONFIRMED status',
+              );
+              settled = true;
+              msg.ack();
+              return;
+            }
+
             if (booking.simulateFailure === true) {
               messagesTotal.inc({ outcome: 'nacked_dlq' });
               deps.logger.warn(
@@ -306,12 +349,6 @@ export function createFulfillmentProcessor(
               issuedAt,
             };
 
-            await deps.bookingStore.markFulfilled(
-              booking.bookingId,
-              voucher,
-              issuedAt,
-            );
-
             await deps.auditLog.writeBookingAudit({
               event: 'VOUCHER_ISSUED',
               bookingId: booking.bookingId,
@@ -320,6 +357,42 @@ export function createFulfillmentProcessor(
               signature,
               issuedAt,
             });
+
+            const markResult = await deps.bookingStore.markFulfilled(
+              booking.bookingId,
+              voucher,
+              issuedAt,
+            );
+            if (!markResult.transitioned) {
+              if (markResult.reason === 'already_fulfilled') {
+                messagesTotal.inc({ outcome: 'duplicate_skipped' });
+                deps.logger.info(
+                  { bookingId: booking.bookingId, eventId: event.eventId },
+                  'Booking was fulfilled concurrently; skipping duplicate idempotently',
+                );
+                settled = true;
+                msg.ack();
+                return;
+              }
+              if (markResult.reason === 'invalid_status') {
+                messagesTotal.inc({ outcome: 'ignored_event' });
+                deps.logger.warn(
+                  { bookingId: booking.bookingId, eventId: event.eventId },
+                  'Booking left CONFIRMED status before fulfillment commit; ignoring event',
+                );
+                settled = true;
+                msg.ack();
+                return;
+              }
+              messagesTotal.inc({ outcome: 'nacked_dlq' });
+              deps.logger.error(
+                { bookingId: booking.bookingId, eventId: event.eventId },
+                'Booking record vanished before fulfillment commit; nacking toward DLQ',
+              );
+              settled = true;
+              msg.nack();
+              return;
+            }
 
             messagesTotal.inc({ outcome: 'fulfilled' });
             deps.logger.info(

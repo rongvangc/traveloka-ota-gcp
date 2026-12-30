@@ -740,7 +740,7 @@ describe('booking-service', () => {
       url: '/internal/reconcile',
     });
     expect(reconcileRes.statusCode).toBe(200);
-    expect(reconcileRes.json()).toEqual({ expiredCount: 1 });
+    expect(reconcileRes.json()).toEqual({ expiredCount: 1, failedCount: 0 });
     expect(h.bookings.get(bk2)?.status).toBe('EXPIRED');
     expect(h.bookings.get(bk3)?.status).toBe('PENDING_PAYMENT');
 
@@ -864,7 +864,7 @@ describe('booking-service', () => {
     }
   });
 
-  it('compensates hotel hold when simulateFailure is true, deduplicates concurrent requests, and propagates W3C traceparent', async () => {
+  it('persists simulateFailure on PENDING_PAYMENT booking, deduplicates concurrent requests, and propagates W3C traceparent', async () => {
     const h = createHarness();
     appsToClose.push(h.app);
 
@@ -878,11 +878,13 @@ describe('booking-service', () => {
         simulateFailure: true,
       },
     });
-    expect(simRes.statusCode).toBe(502);
-    expect(simRes.json().status).toBe('FAILED_COMPENSATED');
+    expect(simRes.statusCode).toBe(201);
+    const simBooking = simRes.json();
+    expect(simBooking.status).toBe('PENDING_PAYMENT');
+    expect(h.bookings.get(simBooking.bookingId)?.simulateFailure).toBe(true);
     expect(h.calls.map((c) => c.url)).toEqual([
       `${BASE_URL}/hotels/hold`,
-      `${BASE_URL}/hotels/cancel`,
+      `${BASE_URL}/flights/hold`,
     ]);
 
     // Concurrent requests with the same Idempotency-Key execute KMS/holds only once.
@@ -1119,5 +1121,49 @@ describe('booking-service', () => {
     expect(payPubFail.statusCode).toBe(502);
     expect(payPubFail.json().status).toBe('CONFIRMED');
     expect(h.bookings.get(bk3)?.status).toBe('CONFIRMED');
+  });
+
+  it('continues /internal/reconcile sweep when expiring the first overdue booking throws', async () => {
+    const h = createHarness({ holdTtlSeconds: 60 });
+    appsToClose.push(h.app);
+
+    const res1 = await h.app.inject({
+      method: 'POST',
+      url: '/api/v1/bookings',
+      headers: { 'Idempotency-Key': 'idem-rec-err-1' },
+      payload: { offerId: 'off-combo-1', guest: makeGuestPayload() },
+    });
+    const bk1 = res1.json().bookingId;
+
+    const res2 = await h.app.inject({
+      method: 'POST',
+      url: '/api/v1/bookings',
+      headers: { 'Idempotency-Key': 'idem-rec-err-2' },
+      payload: { offerId: 'off-combo-1', guest: makeGuestPayload() },
+    });
+    const bk2 = res2.json().bookingId;
+
+    h.advanceTimeMs(90_000);
+
+    const origTransition = h.store.transitionBookingStatus.bind(h.store);
+    const failFirstSpy = vi
+      .spyOn(h.store, 'transitionBookingStatus')
+      .mockImplementation(async (id, expected, updated) => {
+        if (id === bk1) {
+          throw new Error('transient firestore error on first booking');
+        }
+        return origTransition(id, expected, updated);
+      });
+
+    const reconcileRes = await h.app.inject({
+      method: 'POST',
+      url: '/internal/reconcile',
+    });
+    expect(reconcileRes.statusCode).toBe(200);
+    expect(reconcileRes.json()).toEqual({ expiredCount: 1, failedCount: 1 });
+    expect(h.bookings.get(bk1)?.status).toBe('PENDING_PAYMENT');
+    expect(h.bookings.get(bk2)?.status).toBe('EXPIRED');
+
+    failFirstSpy.mockRestore();
   });
 });

@@ -52,7 +52,7 @@ export interface BookingRecord {
   guest: BookingGuest;
   totalPriceVnd: number;
   supplierHolds: SupplierHolds;
-  simulateFailure?: string | boolean;
+  simulateFailure?: boolean;
   voucher?: VoucherMetadata;
   createdAt: string;
   updatedAt: string;

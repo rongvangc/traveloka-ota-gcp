@@ -160,48 +160,39 @@ Invoke-RestMethod -Method POST -Uri "http://localhost:4588/v2/entries:list" `
 
 ## 3. Bài tập phá/sửa thực chiến: Kích hoạt lỗi DLQ (`nacked_dlq`), bắt cảnh báo trên Grafana & truy vết trên Jaeger
 
-**Tình huống:** Một message lỗi định dạng (hoặc tham chiếu `bookingId` không tồn tại) rơi vào topic `booking-events`. Bạn cần chứng minh:
+**Tình huống:** Một booking được đánh dấu `simulateFailure: true` rồi thanh toán (`/pay`) để phát event `booking.confirmed` vào topic `booking-events`. Bạn cần chứng minh:
 1. `fulfillment-service` **không crash**, từ chối message (`nack`), đẩy số đếm `nacked_dlq` lên.
 2. Panel **`Fulfillment DLQ (nacked_dlq)`** trên Grafana chuyển từ xanh sang **đỏ**.
-3. Sau 5 lần retry (`max_delivery_attempts = 5`), message được chuyển sang `booking-events-dlq` và bạn đọc được span lỗi trên Jaeger!
+3. Sau 5 lần retry (`max_delivery_attempts = 5`), message được chuyển sang `booking-events-dlq` và bạn đọc được trace liên kết từ `/pay` sang `fulfillment-service` trên Jaeger!
 
-### Bước 1 — Phá: Publish một message lỗi kèm `traceparent` giả lập lên Pub/Sub
+### Bước 1 — Phá: Tạo booking với `simulateFailure: true` rồi thanh toán (`/pay`)
 
-> Ghi chú: `booking-service` chặn `simulateFailure: true` ngay ở bước `runHoldSaga` (trả `502 FAILED_COMPENSATED`, không publish sang `booking-events`). Vì vậy để test trực tiếp đường DLQ của `fulfillment-service`, ta publish một event `booking.confirmed` có `bookingId` không tồn tại (kèm `traceparent` hợp lệ để vẫn thấy trace trên Jaeger!):
+`booking-service` lưu cờ `simulateFailure: true` vào `BookingRecord` (giữ trạng thái `PENDING_PAYMENT` bình thường, không ngắt `runHoldSaga`). Khi bạn gọi `/pay`, `booking-service` chuyển sang `CONFIRMED` và publish `booking.confirmed` lên Pub/Sub; `fulfillment-service` đọc được cờ này và deterministically `nack()` để Pub/Sub retry 5 lần rồi đẩy sang `booking-events-dlq`:
 
 ```powershell
-$traceId = -join ((1..32) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
-$spanId  = -join ((1..16) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
-$traceparent = "00-$traceId-$spanId-01"
+# 1. Lấy combo offerId hợp lệ
+$search = Invoke-RestMethod "http://localhost:3001/api/v1/search?destination=DAD&checkIn=2026-06-01&checkOut=2026-06-03&type=combo"
+$offerId = $search.offers[0].offerId
 
-$badEvent = @{
-  eventId     = "evt-dlq-drill-$(Get-Random)"
-  eventType   = "booking.confirmed"
-  bookingId   = "bk-does-not-exist-999"
-  bookingType = "combo"
-  occurredAt  = (Get-Date).ToUniversalTime().ToString("o")
-  traceparent = $traceparent
-} | ConvertTo-Json -Compress
+# 2. Tạo booking với simulateFailure = true (trả HTTP 201 PENDING_PAYMENT)
+$dlqBookingBody = @{
+  offerId         = $offerId
+  simulateFailure = $true
+  guest = @{
+    fullName       = "Pham Minh Duc"
+    email          = "duc.pham@example.com"
+    passportNumber = "VN44556677"
+  }
+} | ConvertTo-Json -Depth 4
 
-$msgDataB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($badEvent))
-$publishPayload = @{
-  messages = @(
-    @{
-      data       = $msgDataB64
-      attributes = @{
-        eventType   = "booking.confirmed"
-        bookingId   = "bk-does-not-exist-999"
-        traceparent = $traceparent
-      }
-    }
-  )
-} | ConvertTo-Json -Depth 5
+$dlqBk = Invoke-RestMethod -Method POST -Uri "http://localhost:3002/api/v1/bookings" `
+  -Headers @{ "Idempotency-Key" = "dlq-drill-$(Get-Random)" } `
+  -ContentType "application/json" -Body $dlqBookingBody
+$dlqBookingId = $dlqBk.bookingId
 
-Invoke-RestMethod -Method POST `
-  -Uri "http://localhost:4588/v1/projects/floci-local/topics/booking-events:publish" `
-  -Headers @{ Authorization = "Bearer floci" } -ContentType "application/json" -Body $publishPayload
-
-Write-Host "Đã gửi message lỗi! Trace ID trên Jaeger: $traceId" -ForegroundColor Yellow
+# 3. Thanh toán -> publish booking.confirmed kèm traceparent để fulfillment-service nack 5 lần -> DLQ
+$paidDlq = Invoke-RestMethod -Method POST -Uri "http://localhost:3002/api/v1/bookings/$dlqBookingId/pay"
+Write-Host "Đã xác nhận booking lỗi: $dlqBookingId ($($paidDlq.status)) -> chờ nack vào booking-events-dlq" -ForegroundColor Yellow
 ```
 
 ### Bước 2 — Quan sát metric, Grafana & Jaeger
@@ -219,7 +210,7 @@ kubectl --kubeconfig .kube\floci-gke.yaml logs -n ota deployment/fulfillment-ser
 
 Mở giao diện trực quan:
 - **Grafana (`http://localhost:3000`):** Mở **`Traveloka OTA Overview`** -> panel **`Fulfillment DLQ (nacked_dlq)`** chuyển **ĐỎ** (`>= 1`).
-- **Jaeger (`http://localhost:16686`):** Dán `traceId` in ra ở Bước 1 vào ô **Lookup by Trace ID** để xem span `fulfillment.process_message` của `fulfillment-service`!
+- **Jaeger (`http://localhost:16686`):** Chọn Service `booking-service` -> **Find Traces** -> mở trace `POST /api/v1/bookings/:id/pay` (của `$dlqBookingId`) để xem span con `fulfillment.process_message` trên `fulfillment-service` lặp lại theo từng lần retry!
 
 ### Bước 3 — Dọn dẹp các tiến trình port-forward
 

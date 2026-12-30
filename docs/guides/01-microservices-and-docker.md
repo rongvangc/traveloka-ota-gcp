@@ -166,10 +166,17 @@ Invoke-RestMethod -Method POST -Uri "http://localhost:4000/admin/faults" -Conten
 
 ### Bước 3 — Quan sát Mini-Saga Rollback (`FAILED_COMPENSATED`)
 
-Gỡ lỗi hotel, sau đó tạo một combo offer mới và gọi `booking-service` với `simulateFailure: true` (hoặc bật `flight.forceHoldFail = true`):
+Gỡ lỗi hotel, bật `flight.forceHoldFail = true` qua `/admin/faults`, sau đó tạo một combo offer mới và gọi `POST /api/v1/bookings`:
 
 ```powershell
 Invoke-RestMethod -Method DELETE -Uri "http://localhost:4000/admin/faults"
+
+$faultFlightHold = @{
+  flight = @{
+    forceHoldFail = $true
+  }
+} | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method POST -Uri "http://localhost:4000/admin/faults" -ContentType "application/json" -Body $faultFlightHold
 
 $search = Invoke-RestMethod "http://localhost:3001/api/v1/search?destination=DAD&checkIn=2026-06-01&checkOut=2026-06-03&type=combo"
 $offerId = $search.offers[0].offerId
@@ -181,7 +188,6 @@ $bookingBody = @{
     email          = "vana@example.com"
     passportNumber = "C1234567"
   }
-  simulateFailure = $true
 } | ConvertTo-Json -Depth 4
 
 try {
@@ -199,7 +205,7 @@ try {
 ```
 
 **Kết quả kỳ vọng:**
-- `booking-service` giữ hotel trước, sau đó gặp `'Simulated flight hold failure'`, tự gọi `POST /hotels/cancel` để trả phòng, trả **HTTP `502`** với `"status": "FAILED_COMPENSATED"`.
+- `booking-service` giữ hotel trước, sau đó gặp lỗi `503` khi giữ flight do `forceHoldFail = true`, tự gọi `POST /hotels/cancel` để trả phòng, trả **HTTP `502`** với `"status": "FAILED_COMPENSATED"`.
 - Metric `ota_saga_compensations_total{...,outcome="compensated"}` tăng lên `1`.
 
 ### Bước 4 — Sửa & xác minh hồi phục

@@ -6,6 +6,7 @@ import {
   createFulfillmentProcessor,
   type FulfillmentBookingStore,
   type FulfillmentLogger,
+  type MarkFulfilledResult,
 } from '../src/processor';
 
 const FIXED_NOW = new Date('2026-12-30T09:15:00.000Z');
@@ -63,10 +64,20 @@ function createHarness(initialBookings: BookingRecord[] = []) {
       return found ? structuredClone(found) : null;
     }),
     markFulfilled: vi.fn(
-      async (bookingId: string, voucher: VoucherMetadata, updatedAt: string) => {
+      async (
+        bookingId: string,
+        voucher: VoucherMetadata,
+        updatedAt: string,
+      ): Promise<MarkFulfilledResult> => {
         const existing = bookings.get(bookingId);
         if (!existing) {
-          throw new Error(`Missing booking ${bookingId}`);
+          return { transitioned: false, reason: 'not_found' };
+        }
+        if (existing.status === 'FULFILLED') {
+          return { transitioned: false, reason: 'already_fulfilled' };
+        }
+        if (existing.status !== 'CONFIRMED') {
+          return { transitioned: false, reason: 'invalid_status' };
         }
         bookings.set(bookingId, {
           ...existing,
@@ -74,6 +85,7 @@ function createHarness(initialBookings: BookingRecord[] = []) {
           voucher,
           updatedAt,
         });
+        return { transitioned: true };
       },
     ),
   };
@@ -231,6 +243,9 @@ describe('fulfillment processor', () => {
       signature: 'kms-sig-base64-abc',
       issuedAt: FIXED_NOW_ISO,
     });
+    expect(h.auditLog.writeBookingAudit.mock.invocationCallOrder[0]).toBeLessThan(
+      h.bookingStore.markFulfilled.mock.invocationCallOrder[0]!,
+    );
 
     expect(msg.ack).toHaveBeenCalledTimes(1);
     expect(msg.nack).not.toHaveBeenCalled();
@@ -353,5 +368,61 @@ describe('fulfillment processor', () => {
     expect(msg.nack).toHaveBeenCalledTimes(1);
     expect(msg.ack).not.toHaveBeenCalled();
     expect(await h.getOutcomeCount('nacked_dlq')).toBe(1);
+  });
+
+  it('ignores and acks booking.confirmed when booking is not in CONFIRMED status (e.g. EXPIRED)', async () => {
+    const h = createHarness([makeBooking({ status: 'EXPIRED' })]);
+    const msg = makeMessage(JSON.stringify(makeEvent()));
+
+    await h.processor.handleMessage(msg);
+
+    expect(h.kms.signDigest).not.toHaveBeenCalled();
+    expect(h.storage.uploadVoucher).not.toHaveBeenCalled();
+    expect(h.storage.createSignedUrl).not.toHaveBeenCalled();
+    expect(h.auditLog.writeBookingAudit).not.toHaveBeenCalled();
+    expect(h.bookingStore.markFulfilled).not.toHaveBeenCalled();
+    expect(h.logger.warn).toHaveBeenCalled();
+    expect(h.bookings.get('bk-1001')?.status).toBe('EXPIRED');
+
+    expect(msg.ack).toHaveBeenCalledTimes(1);
+    expect(msg.nack).not.toHaveBeenCalled();
+    expect(await h.getOutcomeCount('ignored_event')).toBe(1);
+  });
+
+  it('nacks before calling markFulfilled when writeBookingAudit fails transiently', async () => {
+    const h = createHarness([makeBooking()]);
+    h.auditLog.writeBookingAudit.mockRejectedValueOnce(
+      new Error('cloud logging temporarily unavailable'),
+    );
+    const msg = makeMessage(JSON.stringify(makeEvent()));
+
+    await h.processor.handleMessage(msg);
+
+    expect(h.auditLog.writeBookingAudit).toHaveBeenCalledTimes(1);
+    expect(h.bookingStore.markFulfilled).not.toHaveBeenCalled();
+    expect(h.bookings.get('bk-1001')?.status).toBe('CONFIRMED');
+    expect(h.logger.error).toHaveBeenCalled();
+
+    expect(msg.nack).toHaveBeenCalledTimes(1);
+    expect(msg.ack).not.toHaveBeenCalled();
+    expect(await h.getOutcomeCount('nacked_dlq')).toBe(1);
+  });
+
+  it('acks cleanly as duplicate_skipped when markFulfilled loses the transaction race', async () => {
+    const h = createHarness([makeBooking()]);
+    vi.mocked(h.bookingStore.markFulfilled).mockResolvedValueOnce({
+      transitioned: false,
+      reason: 'already_fulfilled',
+    });
+    const msg = makeMessage(JSON.stringify(makeEvent()));
+
+    await h.processor.handleMessage(msg);
+
+    expect(h.bookingStore.markFulfilled).toHaveBeenCalledTimes(1);
+    expect(h.logger.info).toHaveBeenCalled();
+    expect(msg.ack).toHaveBeenCalledTimes(1);
+    expect(msg.nack).not.toHaveBeenCalled();
+    expect(await h.getOutcomeCount('duplicate_skipped')).toBe(1);
+    expect(await h.getOutcomeCount('fulfilled')).toBe(0);
   });
 });

@@ -560,7 +560,6 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
         hotelItemId: itemIds.hotelItemId,
         flightItemId: itemIds.flightItemId,
         guestName: guest.fullName,
-        simulateFailure,
         logger: request.log,
       });
 
@@ -881,14 +880,23 @@ export function buildBookingApp(opts: BookingAppOptions): FastifyInstance {
     );
 
     let expiredCount = 0;
+    let failedCount = 0;
     for (const record of overdue) {
-      const result = await expireBooking(record.bookingId, request.log);
-      if (result.found && result.expired) {
-        expiredCount += 1;
+      try {
+        const result = await expireBooking(record.bookingId, request.log);
+        if (result.found && result.expired) {
+          expiredCount += 1;
+        }
+      } catch (err) {
+        failedCount += 1;
+        request.log.error(
+          { err, bookingId: record.bookingId },
+          'Failed to expire overdue booking during reconcile sweep',
+        );
       }
     }
 
-    return reply.code(200).send({ expiredCount });
+    return reply.code(200).send({ expiredCount, failedCount });
   });
 
   app.get<{ Params: { id: string } }>(
