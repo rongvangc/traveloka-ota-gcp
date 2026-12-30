@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flociFetchJson, resolveGcpConfig } from '../src/gcp/config';
 
@@ -143,14 +144,38 @@ describe('Pub/Sub subscribeBookingEvents error handling', () => {
 describe('telemetry subpath export and lazy fastify loading', () => {
   const sharedDir = resolve(__dirname, '..');
 
-  it('exposes ./telemetry subpath export in package.json', () => {
+  it('exposes ./telemetry subpath export and resolves under tsconfig.base.json moduleResolution', () => {
     const pkg = JSON.parse(readFileSync(resolve(sharedDir, 'package.json'), 'utf8')) as {
       exports: Record<string, { types: string; default: string }>;
+      typesVersions: Record<string, Record<string, string[]>>;
     };
     expect(pkg.exports['./telemetry']).toEqual({
       types: './dist/telemetry.d.ts',
       default: './dist/telemetry.js',
     });
+    expect(pkg.typesVersions['*']?.telemetry).toEqual(['./dist/telemetry.d.ts']);
+
+    const tsconfigPath = resolve(sharedDir, '..', 'tsconfig.base.json');
+    const configFile = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
+    expect(configFile.error).toBeUndefined();
+    const parsed = ts.parseJsonConfigFileContent(
+      configFile.config,
+      ts.sys,
+      resolve(sharedDir, '..'),
+    );
+    expect(parsed.errors).toEqual([]);
+
+    const containingFile = resolve(sharedDir, '..', 'mock-suppliers', 'src', 'index.ts');
+    const resolution = ts.resolveModuleName(
+      '@ota/shared/telemetry',
+      containingFile,
+      parsed.options,
+      ts.sys,
+    );
+    expect(resolution.resolvedModule?.resolvedFileName).toBeDefined();
+    expect(resolve(resolution.resolvedModule!.resolvedFileName)).toBe(
+      resolve(sharedDir, 'dist', 'telemetry.d.ts'),
+    );
   });
 
   it('does not eagerly load fastify when importing @ota/shared index', () => {
